@@ -24,6 +24,47 @@
       return "";
     }
   };
+  function repairBrokenLinks(doc, base, missingPages, pagesByURL, resources) {
+    if (!missingPages.size) return new Map();
+    const { origin } = new URL(base);
+    const linkedPages = new Set(
+      [...doc.querySelectorAll("a[href]")].map((link) => {
+        const href = absolute(link.getAttribute("href"), base);
+        return resources.get(href)?.url || href;
+      }),
+    );
+    const repairs = new Map();
+    for (const url of missingPages) {
+      if (!linkedPages.has(url)) continue;
+      const broken = new URL(url);
+      if (broken.origin !== origin || broken.search) continue;
+      const path = /^(.*\/)([a-z0-9]+(?:-[a-z0-9]+)+)\/?$/.exec(
+        broken.pathname,
+      );
+      if (!path) continue;
+      const [, parent, slug] = path;
+      const candidates = [...pagesByURL.keys()].filter((href) => {
+        const page = new URL(href);
+        if (page.origin !== origin || page.search) return false;
+        const target = page.pathname.replace(/\/$/, "");
+        if (target.slice(0, target.lastIndexOf("/") + 1) !== parent)
+          return false;
+        const name = target.slice(parent.length);
+        if (name.length !== slug.length + 1) return false;
+        const gap = [...name].findIndex(
+          (letter, index) => letter !== slug[index],
+        );
+        return (
+          /^[a-z]$/.test(name[gap]) &&
+          name.slice(0, gap) + name.slice(gap + 1) === slug
+        );
+      });
+      // A working link on the same page corroborates the unique spelling match.
+      if (candidates.length === 1 && linkedPages.has(candidates[0]))
+        repairs.set(url, candidates[0]);
+    }
+    return repairs;
+  }
   const mediaType = (record, url) => {
     const aliases = {
       "image/jpg": "image/jpeg",
@@ -77,6 +118,7 @@
     records,
     warnings = [],
     onStage = () => {},
+    failedResources = [],
   ) {
     const pause = M.browserTimeSlice();
     source = absolute(source, source);
@@ -96,6 +138,17 @@
           (record) => record.kind === "page" && record.type === "text/html",
         )
         .map((record) => [record.url, record]),
+    );
+    const missingPages = new Set(
+      failedResources
+        .filter(
+          ({ kind, status, url }) =>
+            kind === "page" &&
+            [404, 410].includes(status) &&
+            absolute(url, source) === url &&
+            !resources.has(url),
+        )
+        .map(({ url }) => url),
     );
     const queryAliases = new Map();
     const pages = [...pagesByURL.values()].filter((record) => {
@@ -353,6 +406,13 @@
           doc.querySelector("base[href]")?.getAttribute("href") || record.url,
           record.url,
         ) || record.url;
+      const repairedLinks = repairBrokenLinks(
+        doc,
+        base,
+        missingPages,
+        pagesByURL,
+        resources,
+      );
       await packageIcons(doc, base);
       if (index === 0) home = { doc, base };
       const key =
@@ -546,9 +606,11 @@
               continue;
             }
             if (url) {
-              const original = resources.get(url)?.url || url;
+              const repaired = el.tagName === "A" && repairedLinks.get(url);
+              const original = repaired || resources.get(url)?.url || url;
               if (
                 el.tagName === "A" &&
+                !repaired &&
                 !resources.has(url) &&
                 new URL(url).origin === new URL(base).origin
               ) {
@@ -556,6 +618,10 @@
                   "Link kept on source site (no captured destination): " + url,
                 );
               }
+              if (repaired)
+                notes.add(
+                  "Repaired broken internal link · " + url + " → " + repaired,
+                );
               let fragment = "";
               try {
                 fragment = new URL(value, base).hash;
@@ -1140,6 +1206,7 @@
               status.textContent = phase;
               scanSummary(phase);
             },
+            step.failed_resources || [],
           );
           if (durable) raw.length = 0;
           project.capture.failed_resources = step.failed_resources || [];

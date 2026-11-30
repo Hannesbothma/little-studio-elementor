@@ -34,10 +34,10 @@ const project = {
     html:
       '<body class="kit"><header><h2>Shared header context</h2><img src="' +
       source +
-      '" alt="Context image"><ul><li><span class="context-label">Inherited component color</span></li></ul></header><main><section><div><div><div><p>Page ' +
+      '" alt="Context image"><ul><li><span class="context-label">Inherited component color</span></li></ul><form><label>Email <input type="email" name="email"></label></form></header><main><section><div><div><div><p>Page ' +
       key +
       "</p></div></div></div></section><section><h2>Second section</h2></section></main></body>",
-    css: "header{padding:12px}header img{width:20px}.context-label{color:var(--ink)}",
+    css: "body{margin:0 -10px}header{padding:12px}header img{width:20px}.context-label{color:var(--ink)}",
     js: "",
   })),
 };
@@ -113,6 +113,30 @@ try {
   let ready = await save();
   assert.equal(Object.keys(ready.templates).length, 1);
   const template = Object.values(ready.templates)[0];
+  const flatten = (nodes) =>
+    nodes.flatMap((node) => [node, ...flatten(node.elements)]);
+  if (!(await page.evaluate(() => LSE_CONFIG.pro))) {
+    const shared = flatten((await rpc("test", { id: template.id })).elements);
+    assert(
+      shared.some(
+        (node) =>
+          node.widgetType === "html" && node.settings.html.includes("<form"),
+      ),
+    );
+  }
+  for (const { key, id } of ready.pages) {
+    const saved = flatten((await rpc("test", { id })).elements);
+    assert.equal(ready.reports[key].fallbacks, 0);
+    assert.equal(
+      ready.reports[key].native_widgets,
+      saved.filter((node) => node.elType === "widget").length,
+    );
+    assert(
+      ready.reports[key].layout_review.some((finding) =>
+        finding.includes("negative body margins removed during conversion"),
+      ),
+    );
+  }
   assert.match(
     (await rpc("test", { id: template.id })).css,
     /--lse-captured-ink/,
@@ -120,6 +144,14 @@ try {
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 1000 });
     await page.goto(ready.pages[0].preview_url);
+    assert.equal(
+      await page.evaluate(
+        () =>
+          document.documentElement.scrollWidth -
+          document.documentElement.clientWidth,
+      ),
+      0,
+    );
     assert.deepEqual(
       await page
         .locator("[data-lse-shared-style]")

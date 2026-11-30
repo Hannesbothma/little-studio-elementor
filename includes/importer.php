@@ -2720,6 +2720,20 @@ final class LSE_Importer
                 ($parts ? '|site-parts-v1|' . wp_json_encode($parts) : ''),
         );
     }
+    private static function count_saved_elements($tree, &$counts)
+    {
+        foreach ($tree as $node) {
+            $counts['elements']++;
+            if (($node['elType'] ?? '') === 'widget') {
+                if (($node['widgetType'] ?? '') === 'html') {
+                    $counts['fallbacks']++;
+                } else {
+                    $counts['native_widgets']++;
+                }
+            }
+            self::count_saved_elements($node['elements'] ?? [], $counts);
+        }
+    }
     private static function find_node($tree, $id)
     {
         foreach ($tree as $node) {
@@ -3124,6 +3138,41 @@ final class LSE_Importer
         foreach ($job['pages'] as &$page) {
             $post = get_post($page['id']);
             $page['post_status'] = $post ? $post->post_status : 'missing';
+            if ($job['state'] === 'ready' && $page['done']) {
+                $report = &$job['reports'][$page['key']];
+                $report['warnings'] = array_values(
+                    array_filter(
+                        $report['warnings'] ?? [],
+                        static fn($warning) => !preg_match(
+                            '/^This template includes \d+ HTML widget\(s\)\./',
+                            $warning,
+                        ),
+                    ),
+                );
+                unset(
+                    $report['native'],
+                    $report['elements'],
+                    $report['fallbacks'],
+                );
+                $tree = $post
+                    ? json_decode(
+                        get_post_meta($post->ID, '_elementor_data', true),
+                        true,
+                    )
+                    : null;
+                if (is_array($tree)) {
+                    $counts = [
+                        'elements' => 0,
+                        'native_widgets' => 0,
+                        'fallbacks' => 0,
+                    ];
+                    self::count_saved_elements($tree, $counts);
+                    $report = $counts + $report;
+                    $report['native'] =
+                        $counts['elements'] - $counts['fallbacks'];
+                }
+                unset($tree, $report);
+            }
             $native_stamp = $post ? self::stamp($post->ID) : '';
             $shared_stamps = $post
                 ? self::shared_stamps($post->ID, $shared_cache)

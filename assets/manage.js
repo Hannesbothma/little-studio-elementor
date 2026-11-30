@@ -499,14 +499,12 @@
                 current.pages.find((page) => page.key === key)?.current_title ||
                 key;
               const warnings = report.warnings || [];
+              const counts = window.LSEReports.savedWidgetCounts(report);
               return (
                 '<details class="lse-report-page"><summary>' +
                 escapeHtml(title) +
-                "</summary><p>" +
-                report.native +
-                " native elements · " +
-                report.fallbacks +
-                " HTML regions</p>" +
+                "</summary>" +
+                (counts ? "<p>" + escapeHtml(counts) + "</p>" : "") +
                 window.LSEReports.render(warnings) +
                 (report.layout_review?.length
                   ? "<ul>" +

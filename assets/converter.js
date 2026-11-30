@@ -3595,9 +3595,46 @@
       ];
       const canvasColors = new Map();
       const transparent = "rgba(0, 0, 0, 0)";
+      const sourceBodyStyle = d.body.getAttribute("style");
+      function restoreBodyStyle() {
+        if (sourceBodyStyle === null) d.body.removeAttribute("style");
+        else d.body.setAttribute("style", sourceBodyStyle);
+      }
       for (const width of widths) {
+        restoreBodyStyle();
         frame.style.width = (measurementWidths.get(width) ?? width) + "px";
         await new Promise((r) => setTimeout(r, 25));
+        const viewport = d.documentElement.clientWidth;
+        const content = d.documentElement.scrollWidth;
+        let overflow;
+        if (content - viewport > 2) {
+          const body = d.body.getBoundingClientRect();
+          const style = w.getComputedStyle(d.body);
+          const insets = [
+            body.left < -2 && parseFloat(style.marginLeft) < 0 && "margin-left",
+            body.right > viewport + 2 &&
+              parseFloat(style.marginRight) < 0 &&
+              "margin-right",
+          ].filter(Boolean);
+          const edge =
+            layoutDevices.has(width) &&
+            Math.abs(body.right - content) <= 2 &&
+            insets.length
+              ? "body"
+              : "";
+          for (const inset of insets)
+            d.body.style.setProperty(inset, "0", "important");
+          if (layoutDevices.has(width)) {
+            overflow = {
+              width,
+              viewport,
+              content,
+              edge,
+              rootMarginsReset: insets.length > 0,
+            };
+            sourceOverflow.push(overflow);
+          }
+        }
         fitHeadings();
         if (
           options.preserveCSS &&
@@ -3612,15 +3649,6 @@
               ? w.getComputedStyle(d.body).backgroundColor
               : rootColor,
           );
-        }
-        let overflow;
-        if (layoutDevices.has(width)) {
-          const viewport = d.documentElement.clientWidth;
-          const content = d.documentElement.scrollWidth;
-          if (content - viewport > 2) {
-            overflow = { width, viewport, content };
-            sourceOverflow.push(overflow);
-          }
         }
         const parents = new WeakMap(),
           inlineBoxes = new WeakMap();
@@ -3761,6 +3789,7 @@
           props.actualWidth = String(bounds.width);
           if (
             overflow &&
+            !overflow.rootMarginsReset &&
             !overflow.edge &&
             entry.node !== d.body &&
             bounds.width > 0 &&
@@ -3991,6 +4020,7 @@
           snapshots.get(entry.element.id)[width] = props;
         }
       }
+      restoreBodyStyle();
       typography.restore();
       function fontFaces(rules) {
         let result = "";
@@ -5622,7 +5652,7 @@
       }
       const excluded = new Set(regions.map((region) => region.id));
       const layoutReview = sourceOverflow.map(
-        ({ width, viewport, content, edge }) =>
+        ({ width, viewport, content, edge, rootMarginsReset }) =>
           "Source horizontal overflow: " +
           width +
           "px: " +
@@ -5630,7 +5660,10 @@
           "px content / " +
           viewport +
           "px viewport" +
-          (edge ? "; element at right edge: " + edge : ""),
+          (edge ? "; element at right edge: " + edge : "") +
+          (rootMarginsReset
+            ? "; negative body margins removed during conversion"
+            : ""),
       );
       for (const [entry, samples] of floatedRows) {
         const { element, node } = entry;

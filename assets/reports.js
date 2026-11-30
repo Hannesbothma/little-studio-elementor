@@ -425,6 +425,13 @@
       );
       const affectedPages = new Map();
       for (const [key, result] of Object.entries(reports)) {
+        if (result.fallbacks && Number.isFinite(result.native_widgets))
+          addFinding(
+            (pageTitles.get(key) || key) +
+              " · " +
+              result.fallbacks +
+              " saved HTML widget(s) to edit as code in Elementor.",
+          );
         for (const warning of new Set(result.warnings || [])) {
           if (!affectedPages.has(warning)) affectedPages.set(warning, []);
           affectedPages.get(warning).push(key);
@@ -487,12 +494,7 @@
             : [page.done ? "saved" : "pending", page.post_status]
                 .filter(Boolean)
                 .join(" / "),
-          result &&
-            Number.isFinite(result.native) &&
-            result.native +
-              " native elements, " +
-              (result.fallbacks || 0) +
-              " HTML regions",
+          savedWidgetCounts(result),
         ]
           .filter(Boolean)
           .map(plain)
@@ -512,7 +514,7 @@
                 pages.length +
                 " pages checked for source overflow and floated rows at 1440px, 1024px and 390px.",
               "Up to 12 floated rows are recorded per page.",
-              "Checks compare source measurements with converter output. Saved Elementor previews were not rendered by this report.",
+              "Overflow measurements come from the source. Floated-row checks compare the source with converter output. The report does not render saved Elementor previews.",
               ...(layoutFindings.length
                 ? layoutFindings
                 : [
@@ -522,6 +524,7 @@
                   ]),
               "",
               "Page index",
+              "Widget counts are taken from each saved page. Shared templates can be edited separately.",
               ...pageIndex,
             ]
           : []),
@@ -538,6 +541,19 @@
       },
     };
   }
+  function savedWidgetCounts(report) {
+    if (!Number.isFinite(report?.native_widgets)) return "";
+    const { native_widgets: native, fallbacks: html } = report;
+    return (
+      native +
+      " native widget" +
+      (native === 1 ? "" : "s") +
+      ", " +
+      html +
+      " HTML widget" +
+      (html === 1 ? "" : "s")
+    );
+  }
   window.LSEReports = {
     describe,
     finalReady,
@@ -545,6 +561,7 @@
     journal,
     groups,
     render,
+    savedWidgetCounts,
     needsReview: (messages) =>
       groups(messages).some((group) => group.id !== "notes"),
   };

@@ -39,6 +39,12 @@ try {
       <video src="/lodge.mp4" poster="/pool.png" controls muted loop preload="metadata"></video>
       <video src="/lodge.mp4" controls><track kind="captions" src="/en.vtt" srclang="en" label="English"></video>
       <a href="/policies.pdf#page=2">Policies</a>
+      <a href="/lodge/delux-family-rooms/#features">Discover More</a>
+      <a href="/lodge/deluxe-family-rooms/">Deluxe rooms</a>
+      <a href="/lodge/twi-family-rooms/">Ambiguous link</a>
+      <a href="/lodge/twin-family-rooms/">Twin rooms</a>
+      <a href="/lodge/garn-view-rooms/">Temporary failure</a>
+      <a href="/lodge/gardn-view-rooms/">A different room</a>
       <input type="image" src="/pool.png" aria-label="Search">
       </main>`,
       site + "/",
@@ -68,6 +74,17 @@ try {
   records.push(
     { ...records[1], url: duplicate, requested: duplicate },
     page(different, "<title>Only rooms</title><main><h1>Rooms</h1></main>"),
+    ...[
+      "deluxe-family-rooms",
+      "twin-family-rooms",
+      "twig-family-rooms",
+      "gardn-view-rooms",
+    ].map((slug) =>
+      page(
+        site + "/lodge/" + slug + "/",
+        `<title>${slug}</title><main><h1>Rooms</h1></main>`,
+      ),
+    ),
   );
   const result = await tab.evaluate(
     async ({ site, records, duplicate, different }) => {
@@ -85,6 +102,15 @@ try {
             records,
             [],
             (phase) => phases.push(phase),
+            [
+              ["delux-family-rooms", 404],
+              ["twi-family-rooms", 410],
+              ["garn-view-rooms", 503],
+            ].map(([slug, status]) => ({
+              url: site + "/lodge/" + slug + "/",
+              kind: "page",
+              status,
+            })),
           );
         } finally {
           LSEConverter.rewrite = rewrite;
@@ -151,6 +177,14 @@ try {
         home: project.site.home_key === source.key,
         missingSlug: project.pages[1].slug,
         indexing: source.seo.indexing,
+        repairedLinks: [
+          ...document.querySelectorAll(
+            'a[href*="family-rooms"],a[href*="view-rooms"]',
+          ),
+        ].map((link) => link.getAttribute("href")),
+        repairWarnings: project.capture.warnings.filter((warning) =>
+          warning.startsWith("Repaired broken internal link"),
+        ),
         image: caption?.settings,
         video: video?.settings,
         linked: linked?.settings.link,
@@ -177,9 +211,10 @@ try {
   assert.equal(result.title, "Guest Lodge");
   assert.equal(result.reusedMediaMap, true);
   assert.deepEqual(result.phases, [
-    "Packaging page 1 of 3",
-    "Packaging page 2 of 3",
-    "Packaging page 3 of 3",
+    ...Array.from(
+      { length: 7 },
+      (_, index) => "Packaging page " + (index + 1) + " of 7",
+    ),
     "Rewriting packaged media references",
     "Validating captured page data",
   ]);
@@ -193,6 +228,20 @@ try {
   assert(result.home);
   assert.equal(result.missingSlug, "bad-zz");
   assert.equal(result.indexing, "noindex");
+  assert.deepEqual(
+    result.repairedLinks,
+    [
+      "/lodge/deluxe-family-rooms/#features",
+      "/lodge/deluxe-family-rooms/",
+      "/lodge/twi-family-rooms/",
+      "/lodge/twin-family-rooms/",
+      "/lodge/garn-view-rooms/",
+      "/lodge/gardn-view-rooms/",
+    ].map((path) => site + path),
+  );
+  assert.deepEqual(result.repairWarnings, [
+    `Repaired broken internal link · ${site}/lodge/delux-family-rooms/ → ${site}/lodge/deluxe-family-rooms/`,
+  ]);
   assert.equal(result.image.caption_source, "custom");
   assert.equal(result.image.caption, "Pool terrace");
   assert.equal(result.image.lse_image_alt, "Pool");
@@ -219,7 +268,7 @@ try {
   const pdf = result.assetURLs.find(([type]) => type === "application/pdf")[1];
   assert.equal(result.policy, pdf + "#page=2");
   assert.match(result.report, /Skipped 1 page\(s\) \| 1 file\(s\)/);
-  assert.match(result.report, /Guest Lodge · Needs a review/);
+  assert.match(result.report, /Guest Lodge \[lodge\] · Needs a review/);
   assert.equal((result.report.match(/HTTP 404/g) || []).length, 1);
   const slide = await tab.evaluate(async () => {
     const source = LSEConverter.fromHTML(

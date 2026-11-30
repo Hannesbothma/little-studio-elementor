@@ -3,7 +3,7 @@ Contributors: littlestudio
 Requires at least: 6.8
 Tested up to: 7.1.4
 Requires PHP: 8.0
-Stable tag: 0.12.30
+Stable tag: 0.12.31
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -182,6 +182,11 @@ The WordPress capture engine fetches public pages on request; no source scripts,
 PHP files, account data or application backends are installed by capture.
 
 == Changelog ==
+
+= 0.12.31 =
+* Count native and HTML widgets in the saved Elementor drafts.
+* Repair confirmed misspelled internal links when the same page links to the unique captured match.
+* Drop negative horizontal body margins that extend imported websites beyond the viewport.
 
 = 0.12.30 =
 * Check saved file cleanup progress automatically if WordPress stops responding.
