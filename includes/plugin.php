@@ -814,7 +814,8 @@ final class LSE_Plugin
                                 <details class="lse-popover" id="lse-import-menu">
                                     <summary class="button lse-icon-button" aria-label="Import options">⋯</summary>
                                     <div class="lse-popover-panel lse-menu">
-                                        <button type="button" id="lse-remove-import" class="lse-danger">Remove import</button>
+                                        <button type="button" id="lse-remove-import" class="lse-danger">Move import to Trash</button>
+                                        <button type="button" id="lse-delete-import" class="lse-danger">Delete import permanently</button>
                                     </div>
                                 </details>
                             </div>
@@ -893,13 +894,6 @@ final class LSE_Plugin
                 <header class="lse-dialog-head"><h2 id="lse-replace-title">Replace selected pages?</h2></header>
                 <div class="lse-dialog-body"><p>Replace the content of <strong id="lse-replace-count"></strong> selected existing pages?</p><p id="lse-replace-description">Edited or published content may change immediately. Their IDs, addresses and publication status stay the same.</p></div>
                 <footer class="lse-dialog-actions"><button type="submit" class="button" value="cancel" autofocus>Keep current pages</button><button type="submit" class="button button-primary" value="replace">Replace selected pages</button></footer>
-            </form>
-        </dialog>
-        <dialog id="lse-remove-dialog" class="lse-dialog lse-page-dialog" aria-labelledby="lse-remove-title" aria-describedby="lse-remove-description">
-            <form method="dialog">
-                <header class="lse-dialog-head"><h2 id="lse-remove-title">Remove this import?</h2></header>
-                <div class="lse-dialog-body"><p><strong id="lse-remove-name"></strong><br><span id="lse-remove-count" class="lse-small"></span></p><p id="lse-remove-description">Pages and templates move to Trash. The imported menu is removed, and files used only by this import are permanently deleted.</p><label class="lse-check"><input type="checkbox" id="lse-permanent-remove"> Permanently delete the imported pages and unused templates</label></div>
-                <footer class="lse-dialog-actions"><button type="submit" class="button" value="cancel" autofocus>Keep import</button><button type="submit" class="button lse-danger" value="remove">Remove import</button></footer>
             </form>
         </dialog>
         <dialog id="lse-page-dialog" class="lse-dialog lse-page-dialog" aria-labelledby="lse-page-dialog-title">

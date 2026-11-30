@@ -18,6 +18,9 @@ trait LSE_Management
                 );
             }
             $permanent = ($input['permanent'] ?? false) === true;
+            $preserve_dependencies =
+                !$permanent &&
+                ($input['preserve_dependencies'] ?? false) === true;
             if (!$permanent && !EMPTY_TRASH_DAYS) {
                 throw new RuntimeException(
                     'WordPress Trash is disabled. No imported content was removed.',
@@ -25,7 +28,7 @@ trait LSE_Management
             }
             // Check every page before changing anything, including edited or published pages.
             foreach ($job['pages'] as $page) {
-                if (!get_post($page['id'])) {
+                if (empty($page['id']) || !get_post($page['id'])) {
                     continue;
                 }
                 [, , $post] = self::managed_page($job, $page['key']);
@@ -54,6 +57,7 @@ trait LSE_Management
             $kept = [];
             foreach ($job['pages'] as $page) {
                 if (
+                    empty($page['id']) ||
                     !get_post($page['id']) ||
                     (!$permanent && get_post_status($page['id']) === 'trash')
                 ) {
@@ -102,32 +106,29 @@ trait LSE_Management
                         $removed_templates[] = $id;
                     }
                 }
-                if (
-                    !empty($job['menu']) &&
-                    !self::menu_used_elsewhere(
-                        (int) $job['menu'],
-                        array_merge(
-                            array_column($job['pages'], 'id'),
-                            $removed_templates,
-                        ),
-                    )
-                ) {
-                    $result = wp_delete_nav_menu($job['menu']);
-                    if (!is_wp_error($result) && $result) {
-                        $job['menu'] = 0;
-                    }
-                }
-                [
-                    $deleted_assets,
-                    $kept_assets,
-                    $failed_assets,
-                ] = self::remove_import_assets(
-                    $job,
-                    array_merge(
+                if (!$preserve_dependencies) {
+                    $excluded = array_merge(
                         array_column($job['pages'], 'id'),
                         $removed_templates,
-                    ),
-                );
+                    );
+                    if (
+                        !empty($job['menu']) &&
+                        !self::menu_used_elsewhere(
+                            (int) $job['menu'],
+                            $excluded,
+                        )
+                    ) {
+                        $result = wp_delete_nav_menu($job['menu']);
+                        if (!is_wp_error($result) && $result) {
+                            $job['menu'] = 0;
+                        }
+                    }
+                    [
+                        $deleted_assets,
+                        $kept_assets,
+                        $failed_assets,
+                    ] = self::remove_import_assets($job, $excluded);
+                }
             }
             $job['state'] =
                 $kept || $failed_assets || $failed_templates
@@ -141,6 +142,7 @@ trait LSE_Management
                 'assets_removed' => $deleted_assets,
                 'assets_kept' => $kept_assets,
                 'assets_failed' => $failed_assets,
+                'dependencies_kept' => $preserve_dependencies,
             ];
             self::store($job);
             self::background_remove($job['owner'], $job['id']);
@@ -151,7 +153,13 @@ trait LSE_Management
             ) {
                 delete_user_meta(get_current_user_id(), '_lse_last_job');
             }
-            return self::status(['job' => $job['id']]);
+            return !empty($input['compact'])
+                ? [
+                    'id' => $job['id'],
+                    'state' => $job['state'],
+                    'cleanup' => $job['cleanup'],
+                ]
+                : self::status(['job' => $job['id']]);
         } finally {
             if (isset($theme_lock)) {
                 LSE_Locks::release($theme_lock);
@@ -236,7 +244,10 @@ trait LSE_Management
             if (!is_array($other)) {
                 continue;
             }
-            if (($other['state'] ?? '') === 'removed') {
+            if (
+                ($other['state'] ?? '') === 'removed' &&
+                empty($other['cleanup']['dependencies_kept'])
+            ) {
                 foreach (
                     array_merge(
                         array_column($other['pages'] ?? [], 'id'),
@@ -568,11 +579,11 @@ trait LSE_Management
         ksort($stamps);
         return $stamps;
     }
-    private static function review_stamp($id)
+    private static function review_stamp($id, &$cache = null)
     {
         return hash(
             'sha256',
-            self::stamp($id) . wp_json_encode(self::shared_stamps($id)),
+            self::stamp($id) . wp_json_encode(self::shared_stamps($id, $cache)),
         );
     }
     private static function shared_changed($job, $id, $stamps = null)

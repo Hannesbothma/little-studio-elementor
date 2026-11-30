@@ -3,7 +3,7 @@ Contributors: littlestudio
 Requires at least: 6.8
 Tested up to: 7.1.4
 Requires PHP: 8.0
-Stable tag: 0.12.27
+Stable tag: 0.12.28
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -182,6 +182,10 @@ The WordPress capture engine fetches public pages on request; no source scripts,
 PHP files, account data or application backends are installed by capture.
 
 == Changelog ==
+
+= 0.12.28 =
+* Move an import to WordPress Trash immediately, keeping the media and menu for restoration.
+* Offer permanent deletion as a separate menu action.
 
 = 0.12.27 =
 * Preserve editable icon sizes and tab alignment, borders, and dimensions in converted Elementor pages.

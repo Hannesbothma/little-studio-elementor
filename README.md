@@ -50,7 +50,7 @@ Use **Update from file** to update selected existing pages. Their WordPress IDs,
 
 A single HTML file can be imported as a new page or targeted at a selected existing page. Include inline CSS/JavaScript and embedded assets; external dependencies are not fetched during analysis. This does not accept arbitrary file types.
 
-**Remove import** moves every page in the selected import to WordPress Trash, including edited and published pages, after one confirmation. It removes the import from the list, removes its own menu, and moves its own unused shared sections to Trash. Media files and shared sections referenced elsewhere are kept. A changed page stops removal before any pages are touched. Restore pages later through WordPress Trash, or choose the permanent delete option when removing an import.
+**Move import to Trash** immediately trashes the selected import’s pages and unused shared templates, including edited and published pages. It removes the import from the list and keeps its media and menu for restoration. **Delete import permanently** permanently deletes those pages and templates and cleans up exclusive files and menus. A page changed during removal stops the operation before any pages are touched.
 
 A recoverable copy is kept before refreshing each page. **Restore before last update** in the page inspector is available until the page is edited again. It restores the previous page data and supporting metadata while keeping the current publication status. Existing WordPress revisions are also retained. The bulk remove-unedited-drafts action cannot delete pages as an undo of a refresh.
 

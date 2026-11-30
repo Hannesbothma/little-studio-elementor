@@ -3074,6 +3074,22 @@ final class LSE_Importer
     public static function status($input)
     {
         $job = self::load($input['job'] ?? '');
+        if (!empty($input['for_removal'])) {
+            $shared_cache = [];
+            $pages = [];
+            foreach ($job['pages'] as $page) {
+                $id = (int) ($page['id'] ?? 0);
+                if (!$id || !get_post($id)) {
+                    continue;
+                }
+                $pages[] = [
+                    'key' => $page['key'],
+                    'current_stamp' => self::review_stamp($id, $shared_cache),
+                ];
+                wp_cache_delete($id, 'post_meta');
+            }
+            return ['id' => $job['id'], 'pages' => $pages];
+        }
         $job['diagnostics'] = get_option('_lse_diagnostics_' . $job['id'], []);
         unset($job['owner'], $job['fingerprint']);
         $shared_cache = [];

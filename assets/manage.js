@@ -21,7 +21,6 @@
   const backgroundTask = $("#lse-background-task");
   const backgroundView = $("#lse-background-view");
   const pageDialog = $("#lse-page-dialog");
-  const removeDialog = $("#lse-remove-dialog");
   const statusLabels = {
     draft: "Draft",
     publish: "Published",
@@ -85,7 +84,7 @@
       "#lse-new-import,#lse-import-list,#lse-more-imports,[data-import-id],#lse-choose-file," +
         "#lse-resume-import,#lse-worker-retry,#lse-worker-skip,[data-lse-theme-part]," +
         "#lse-page-search,#lse-page-filter,[data-managed-key],#lse-page-inspector button," +
-        "#lse-remove-import,#lse-download,[data-lse-copy-report],#lse-activate,#lse-restore,#lse-page-form input," +
+        "#lse-remove-import,#lse-delete-import,#lse-download,[data-lse-copy-report],#lse-activate,#lse-restore,#lse-page-form input," +
         "#lse-page-save,#lse-page-close,#lse-page-cancel,#lse-flow-close",
     )) {
       element.disabled = disabled;
@@ -571,58 +570,53 @@
     }
   }
 
-  async function remove(imported = current) {
+  async function remove(permanent = false) {
+    const imported = current;
     if (!imported || locked()) return;
     setLoading(true);
+    message(
+      permanent ? "Deleting import permanently…" : "Moving import to Trash…",
+    );
     try {
-      const latest = await A.request("status", { job: imported.id });
-      const published = latest.pages.filter(
-        (page) => page.post_status === "publish",
-      ).length;
-      $("#lse-remove-name").textContent = latest.title;
-      $("#lse-remove-count").textContent =
-        latest.pages.length +
-        (latest.pages.length === 1 ? " page" : " pages") +
-        (published ? " · " + published + " published" : "");
-      const permanent = $("#lse-permanent-remove");
-      permanent.checked = false;
-      removeDialog.returnValue = "cancel";
-      const confirmed = new Promise((resolve) =>
-        removeDialog.addEventListener(
-          "close",
-          () => resolve(removeDialog.returnValue === "remove"),
-          { once: true },
-        ),
-      );
-      removeDialog.showModal();
-      if (!(await confirmed)) return;
+      const latest = await A.request("status", {
+        job: imported.id,
+        for_removal: true,
+      });
       const result = await A.request("remove_import", {
         job: latest.id,
         expected_stamps: Object.fromEntries(
           latest.pages.map((page) => [page.key, page.current_stamp]),
         ),
         consent: true,
-        permanent: permanent.checked,
+        permanent,
+        preserve_dependencies: !permanent,
+        compact: true,
       });
       clearTarget();
       void window.LSERecovery.remove(latest.id);
-      current = result.state === "removed" ? null : result;
+      current =
+        result.state === "removed"
+          ? null
+          : await A.request("status", { job: imported.id });
+      if (!current) imports = imports.filter((item) => item.id !== imported.id);
       selectedKey = current?.pages[0]?.key || null;
       render();
-      await list();
       const deleted = result.cleanup?.assets_removed?.length || 0;
       const retained = result.cleanup?.assets_kept?.length || 0;
       message(
         result.state === "removed"
-          ? "Import removed. " +
+          ? permanent
+            ? "Import deleted. " +
               deleted +
               " file(s) deleted." +
               (retained
                 ? " " + retained + " shared or protected file(s) kept."
                 : "")
+            : "Import moved to WordPress Trash. Media and the menu were kept for restoration."
           : "Some import items could not be removed. Review the import and try again.",
         result.state !== "removed",
       );
+      if (!current && next !== null) await list().catch(() => {});
     } catch (error) {
       message(error.message, true);
     } finally {
@@ -814,6 +808,7 @@
     }
   });
   $("#lse-remove-import").addEventListener("click", () => remove());
+  $("#lse-delete-import").addEventListener("click", () => remove(true));
   $("#lse-site-template-links").addEventListener("click", async (event) => {
     const button = event.target.closest("[data-lse-theme-part]");
     if (!button || !current || locked()) return;

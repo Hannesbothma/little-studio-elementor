@@ -919,6 +919,11 @@ try {
     "publish",
     "Stale bulk removal partly deleted the import",
   );
+  const exclusive = await rpc("test", {
+    operation: "seed-cleanup-attachment",
+    job: original.id,
+    name: "restorable-import.svg",
+  });
   await page.locator("#lse-import-menu > summary").click();
   let removalBrowserDialog = false;
   const recordRemovalDialog = () => {
@@ -926,20 +931,6 @@ try {
   };
   page.on("dialog", recordRemovalDialog);
   await page.locator("#lse-remove-import").click();
-  await page.locator("#lse-remove-dialog").waitFor({ state: "visible" });
-  assert.equal(
-    await page.locator("#lse-remove-name").innerText(),
-    original.title,
-  );
-  await page.locator('#lse-remove-dialog button[value="cancel"]').click();
-  assert.equal(
-    (await rpc("status", { job: original.id })).state,
-    "ready",
-    "Cancel removed the import",
-  );
-  await page.locator("#lse-import-menu > summary").click();
-  await page.locator("#lse-remove-import").click();
-  await page.locator('#lse-remove-dialog button[value="remove"]').click();
   await page.waitForFunction(
     (id) =>
       !Array.from(document.querySelector("#lse-import-list").options).some(
@@ -971,7 +962,12 @@ try {
   );
   const removed = await rpc("status", { job: original.id });
   assert.equal(removed.state, "removed");
-  assert.equal(removed.menu, 0);
+  assert.equal(removed.menu, removal.menu);
+  assert(removed.cleanup.dependencies_kept);
+  assert(
+    await rpc("test", { operation: "attachment-exists", id: exclusive.id }),
+    "The Trash action deleted a file needed if the page is restored",
+  );
   assert.equal(
     removed.activated,
     false,

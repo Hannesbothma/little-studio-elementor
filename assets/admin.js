@@ -59,6 +59,7 @@
     finish: "Finishing the draft import",
     status: "Checking saved progress",
     undo: "Removing unchanged imported drafts",
+    remove_import: "Removing the import",
     activate: "Applying optional homepage/menu settings",
     restore: "Restoring homepage/menu settings",
   };
