@@ -177,6 +177,7 @@ final class LSE_Plugin
             'imports',
             'remove_import',
             'cleanup_import_files',
+            'cleanup_import_progress',
             'manage_page',
             'restore_refresh',
             'check',

@@ -236,6 +236,15 @@ trait LSE_Management
         });
     }
 
+    public static function cleanup_import_progress($input)
+    {
+        $job = self::load($input['job'] ?? '');
+        $lease = get_option(self::key($job['id']) . '_lock');
+        return self::file_cleanup_status($job) + [
+            'working' => (int) ($lease['expires'] ?? 0) > time(),
+        ];
+    }
+
     public static function cleanup_import_files($input)
     {
         $id = $input['job'] ?? '';
@@ -265,10 +274,11 @@ trait LSE_Management
                 $cleanup['assets_failed'] = [];
             }
             self::schedule_file_cleanup($job, 5);
+            $size = max(1, min(8, (int) ($input['batch'] ?? 8)));
             [$deleted, $kept, $failed, $processed] = self::remove_import_assets(
                 $job,
                 $queue['excluded'],
-                array_slice($queue['ids'], $queue['position'], 24),
+                array_slice($queue['ids'], $queue['position'], $size),
             );
             $queue['position'] += $processed;
             $cleanup['assets_removed'] = array_merge(

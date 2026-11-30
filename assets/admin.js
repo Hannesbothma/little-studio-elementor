@@ -61,6 +61,7 @@
     undo: "Removing unchanged imported drafts",
     remove_import: "Removing the import",
     cleanup_import_files: "Cleaning up import files",
+    cleanup_import_progress: "Checking file cleanup",
     activate: "Applying optional homepage/menu settings",
     restore: "Restoring homepage/menu settings",
   };
@@ -265,6 +266,7 @@
         status: 30000,
         background_status: 30000,
         cleanup_import_files: 15000,
+        cleanup_import_progress: 10000,
         update_check: 55000,
       }[action],
       timer = timeout ? setTimeout(() => controller.abort(), timeout) : null;

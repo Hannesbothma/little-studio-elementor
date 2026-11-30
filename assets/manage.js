@@ -238,7 +238,17 @@
               ? "Files remaining " + item.failed
               : item.phase === "paused"
                 ? item.error
-                : "Checking files " + item.checked + " of " + item.total + "…";
+                : item.phase === "checking"
+                  ? "Waiting for WordPress. " +
+                    item.checked +
+                    " of " +
+                    item.total +
+                    " files checked."
+                  : "Checking files " +
+                    item.checked +
+                    " of " +
+                    item.total +
+                    "…";
         return (
           '<div class="lse-actions"><span>' +
           escapeHtml(item.title) +
@@ -255,14 +265,17 @@
       })
       .join("");
     if (!cleanupBusy && cleanupTimer === null) {
-      const next = [...fileCleanups.values()].find(
-        (item) => item.phase === "running",
+      const next = [...fileCleanups.values()].find((item) =>
+        ["running", "checking"].includes(item.phase),
       );
       if (next) {
-        cleanupTimer = setTimeout(() => {
-          cleanupTimer = null;
-          void cleanImportFiles(next);
-        }, 250);
+        cleanupTimer = setTimeout(
+          () => {
+            cleanupTimer = null;
+            void cleanImportFiles(next);
+          },
+          next.phase === "checking" ? 1500 : 250,
+        );
       }
     }
   }
@@ -270,16 +283,44 @@
   async function cleanImportFiles(item, retry = false) {
     if (cleanupBusy) return;
     cleanupBusy = true;
+    const attempts = retry ? 0 : item.attempts || 0;
     try {
-      fileCleanups.set(
-        item.id,
-        await A.request("cleanup_import_files", { job: item.id, retry }),
+      const review =
+        item.phase === "checking" || (retry && item.phase === "paused");
+      let saved = await A.request(
+        review ? "cleanup_import_progress" : "cleanup_import_files",
+        { job: item.id, retry, batch: item.smallBatch ? 1 : 8 },
       );
+      if (review && retry && saved.phase === "failed") {
+        saved = await A.request("cleanup_import_files", {
+          job: item.id,
+          retry: true,
+          batch: 1,
+        });
+      }
+      const progressed =
+        saved.checked !== item.checked || saved.total !== item.total;
+      const checking =
+        saved.phase === "running" &&
+        (saved.working || (!review && !progressed));
+      fileCleanups.set(item.id, {
+        ...saved,
+        phase: checking ? "checking" : saved.phase,
+        attempts: progressed ? 0 : attempts,
+        smallBatch: item.smallBatch,
+      });
     } catch (error) {
+      const temporary =
+        ["AbortError", "TypeError"].includes(error.cause?.name) ||
+        [408, 429, 502, 503, 504].includes(error.lseDetails?.httpStatus);
       fileCleanups.set(item.id, {
         ...item,
-        phase: "paused",
-        error: error.message,
+        phase: temporary && attempts < 3 ? "checking" : "paused",
+        attempts: attempts + 1,
+        smallBatch: true,
+        error: temporary
+          ? "WordPress stopped responding. File cleanup progress is saved."
+          : error.message,
       });
     } finally {
       cleanupBusy = false;

@@ -88,11 +88,35 @@ try {
   assert.equal(savedQueue.total, 2);
 
   await page.unroute(endpoint, interrupt);
+  let lostResponse = false;
+  let checkedSavedProgress = false;
+  await page.route(endpoint, async (route) => {
+    const request = route.request().postData() || "";
+    if (request.includes("lse_cleanup_import_progress")) {
+      checkedSavedProgress = true;
+    }
+    if (!lostResponse && request.includes("lse_cleanup_import_files")) {
+      const response = await route.fetch();
+      assert(response.ok());
+      lostResponse = true;
+      await route.abort("timedout");
+    } else {
+      await route.continue();
+    }
+  });
   await page.reload();
   await page
     .locator("#lse-file-cleanup")
     .getByText(/Files deleted 1 · Files kept 1/)
     .waitFor();
+  assert(
+    lostResponse && checkedSavedProgress,
+    "A lost cleanup response requires a fresh status check",
+  );
+  assert.equal(
+    await page.getByRole("button", { name: "Retry file cleanup" }).count(),
+    0,
+  );
   assert(!(await fileExists(exclusive.id)));
   assert(await fileExists(shared.id));
   assert(
