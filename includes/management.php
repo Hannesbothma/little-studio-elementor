@@ -18,6 +18,14 @@ trait LSE_Management
                 );
             }
             $permanent = ($input['permanent'] ?? false) === true;
+            $defer_cleanup = $permanent && !empty($input['background_cleanup']);
+            if ($defer_cleanup && isset($job['cleanup_queue'])) {
+                return [
+                    'id' => $job['id'],
+                    'state' => 'removed',
+                    'file_cleanup' => self::file_cleanup_status($job),
+                ];
+            }
             $preserve_dependencies =
                 !$permanent &&
                 ($input['preserve_dependencies'] ?? false) === true;
@@ -123,11 +131,23 @@ trait LSE_Management
                             $job['menu'] = 0;
                         }
                     }
-                    [
-                        $deleted_assets,
-                        $kept_assets,
-                        $failed_assets,
-                    ] = self::remove_import_assets($job, $excluded);
+                    if (
+                        $defer_cleanup &&
+                        !$failed_templates &&
+                        ($ids = self::import_asset_ids($job))
+                    ) {
+                        $job['cleanup_queue'] = [
+                            'ids' => $ids,
+                            'position' => 0,
+                            'excluded' => $excluded,
+                        ];
+                    } elseif (!$defer_cleanup) {
+                        [
+                            $deleted_assets,
+                            $kept_assets,
+                            $failed_assets,
+                        ] = self::remove_import_assets($job, $excluded);
+                    }
                 }
             }
             $job['state'] =
@@ -146,6 +166,9 @@ trait LSE_Management
             ];
             self::store($job);
             self::background_remove($job['owner'], $job['id']);
+            if (isset($job['cleanup_queue'])) {
+                self::schedule_file_cleanup($job);
+            }
             if (
                 $job['state'] === 'removed' &&
                 get_user_meta(get_current_user_id(), '_lse_last_job', true) ===
@@ -158,6 +181,9 @@ trait LSE_Management
                     'id' => $job['id'],
                     'state' => $job['state'],
                     'cleanup' => $job['cleanup'],
+                    'file_cleanup' => isset($job['cleanup_queue'])
+                        ? self::file_cleanup_status($job)
+                        : null,
                 ]
                 : self::status(['job' => $job['id']]);
         } finally {
@@ -168,6 +194,111 @@ trait LSE_Management
                 self::unlock($lock);
             }
             LSE_Locks::release($background_lease);
+        }
+    }
+    private static function file_cleanup_status($job)
+    {
+        $queue = $job['cleanup_queue'] ?? null;
+        $total = $queue
+            ? count($queue['ids'])
+            : $job['cleanup']['assets_checked'] ?? 0;
+        $checked = $queue['position'] ?? $total;
+        $failed = count($job['cleanup']['assets_failed'] ?? []);
+        return [
+            'id' => $job['id'],
+            'title' => $job['title'],
+            'total' => $total,
+            'checked' => $checked,
+            'deleted' => count($job['cleanup']['assets_removed'] ?? []),
+            'kept' => count($job['cleanup']['assets_kept'] ?? []),
+            'failed' => $failed,
+            'phase' =>
+                $checked < $total ? 'running' : ($failed ? 'failed' : 'done'),
+        ];
+    }
+
+    private static function schedule_file_cleanup($job, $delay = 0)
+    {
+        $args = [(int) $job['owner'], $job['id']];
+        if (!wp_next_scheduled('lse_file_cleanup', $args)) {
+            wp_schedule_single_event(
+                time() + $delay,
+                'lse_file_cleanup',
+                $args,
+            );
+        }
+    }
+
+    public static function file_cleanup_work($owner, $id)
+    {
+        LSE_Spool::as_owner($owner, static function () use ($id) {
+            self::cleanup_import_files(['job' => $id]);
+        });
+    }
+
+    public static function cleanup_import_files($input)
+    {
+        $id = $input['job'] ?? '';
+        $job = self::load($id);
+        if (!isset($job['cleanup_queue'])) {
+            return self::file_cleanup_status($job);
+        }
+        try {
+            $lock = self::lock($id);
+        } catch (RuntimeException $error) {
+            self::schedule_file_cleanup($job, 5);
+            return self::file_cleanup_status($job);
+        }
+        try {
+            $job = self::load($id);
+            if (!isset($job['cleanup_queue'])) {
+                return self::file_cleanup_status($job);
+            }
+            $queue = &$job['cleanup_queue'];
+            $cleanup = &$job['cleanup'];
+            if ($queue['position'] >= count($queue['ids'])) {
+                if (empty($input['retry']) || !$cleanup['assets_failed']) {
+                    return self::file_cleanup_status($job);
+                }
+                $queue['ids'] = $cleanup['assets_failed'];
+                $queue['position'] = 0;
+                $cleanup['assets_failed'] = [];
+            }
+            self::schedule_file_cleanup($job, 5);
+            [$deleted, $kept, $failed, $processed] = self::remove_import_assets(
+                $job,
+                $queue['excluded'],
+                array_slice($queue['ids'], $queue['position'], 24),
+            );
+            $queue['position'] += $processed;
+            $cleanup['assets_removed'] = array_merge(
+                $cleanup['assets_removed'],
+                $deleted,
+            );
+            $cleanup['assets_kept'] = array_merge(
+                $cleanup['assets_kept'],
+                $kept,
+            );
+            $cleanup['assets_failed'] = array_merge(
+                $cleanup['assets_failed'],
+                $failed,
+            );
+            if ($queue['position'] >= count($queue['ids'])) {
+                $cleanup['assets_checked'] = $queue['position'];
+                if (!$cleanup['assets_failed']) {
+                    unset($job['cleanup_queue']);
+                }
+            }
+            self::store($job);
+            if ($queue['position'] >= count($queue['ids'])) {
+                wp_clear_scheduled_hook('lse_file_cleanup', [
+                    (int) $job['owner'],
+                    $id,
+                ]);
+            }
+            return self::file_cleanup_status($job);
+        } finally {
+            self::unlock($lock);
         }
     }
     private static function menu_used_elsewhere($id, $excluded)
@@ -203,9 +334,8 @@ trait LSE_Management
         }
         return false;
     }
-    private static function remove_import_assets($job, $excluded)
+    private static function import_asset_ids($job)
     {
-        global $wpdb;
         $owned = get_posts([
             'post_type' => 'attachment',
             'post_status' => ['inherit', 'publish', 'private', 'trash'],
@@ -214,7 +344,7 @@ trait LSE_Management
             'meta_key' => '_lse_job',
             'meta_value' => $job['id'],
         ]);
-        $ids = array_values(
+        return array_values(
             array_unique(
                 array_map(
                     'intval',
@@ -225,9 +355,15 @@ trait LSE_Management
                 ),
             ),
         );
+    }
+    private static function remove_import_assets($job, $excluded, $batch = null)
+    {
+        global $wpdb;
+        $ids = $batch ?? self::import_asset_ids($job);
         if (!$ids) {
-            return [[], [], []];
+            return [[], [], [], 0];
         }
+        $started = microtime(true);
         // Older imports have asset IDs in their saved jobs instead of attachment metadata.
         $shared = [];
         $names = $wpdb->get_col(
@@ -267,12 +403,21 @@ trait LSE_Management
         }
         $gallery_ids = self::gallery_attachment_ids($excluded);
         if ($gallery_ids === null) {
-            return [[], [], $ids];
+            return [[], [], $ids, count($ids)];
         }
         $deleted = [];
         $kept = [];
         $failed = [];
+        $processed = 0;
         foreach ($ids as $id) {
+            if (
+                $batch !== null &&
+                $processed &&
+                microtime(true) - $started > 2
+            ) {
+                break;
+            }
+            ++$processed;
             if (get_post_type($id) !== 'attachment') {
                 continue;
             }
@@ -310,7 +455,7 @@ trait LSE_Management
                 LSE_Locks::release($asset_lock);
             }
         }
-        return [$deleted, $kept, $failed];
+        return [$deleted, $kept, $failed, $processed];
     }
     private static function attachment_used_elsewhere($id, $job_id, $excluded)
     {
@@ -704,6 +849,12 @@ trait LSE_Management
         $name = '_lse_summary_' . (int) $job['owner'] . '_' . $job['id'];
         if ($job['state'] === 'removed') {
             delete_option($name);
+            $cleanup = '_lse_cleanup_' . (int) $job['owner'] . '_' . $job['id'];
+            if (isset($job['cleanup_queue'])) {
+                update_option($cleanup, self::file_cleanup_status($job), false);
+            } elseif (isset($job['cleanup']['assets_checked'])) {
+                delete_option($cleanup);
+            }
             return;
         }
         update_option(
@@ -765,9 +916,21 @@ trait LSE_Management
                 $rows[] = $summary;
             }
         }
+        $cleanups =
+            $offset === 0
+                ? $wpdb->get_col(
+                    $wpdb->prepare(
+                        "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s ORDER BY option_id DESC LIMIT 50",
+                        $wpdb->esc_like('_lse_cleanup_' . $owner . '_') . '%',
+                    ),
+                )
+                : [];
         return [
             'imports' => $rows,
             'next' => count($names) > $limit ? $offset + $limit : null,
+            'cleanups' => array_values(
+                array_filter(array_map('get_option', $cleanups)),
+            ),
         ];
     }
     public static function manage_page($input)

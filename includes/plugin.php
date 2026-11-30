@@ -176,6 +176,7 @@ final class LSE_Plugin
         $actions = [
             'imports',
             'remove_import',
+            'cleanup_import_files',
             'manage_page',
             'restore_refresh',
             'check',
@@ -357,6 +358,7 @@ final class LSE_Plugin
                                 'background_start',
                                 'background_status',
                                 'background_decide',
+                                'remove_import',
                                 'theme_part',
                             ],
                             true,
@@ -791,6 +793,7 @@ final class LSE_Plugin
                         admin_url('index.php'),
                     ); ?>" target="_blank" rel="noopener">Keep working in WordPress</a></div>
                     <p id="lse-manage-message" class="lse-notice" role="status" aria-live="polite"></p>
+                    <div id="lse-file-cleanup" class="lse-notice" role="status" aria-live="polite" hidden></div>
                     <?php if (
                         !defined('ELEMENTOR_VERSION')
                     ): ?><p class="lse-notice is-error">Activate Elementor before importing.</p><?php endif; ?>

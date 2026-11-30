@@ -155,6 +155,7 @@ try {
     "portable-content",
     "editable-sections",
     "workflow-cleanup",
+    "removal-queue",
     "maps-regression",
     "fidelity-regression",
     "website-fidelity",

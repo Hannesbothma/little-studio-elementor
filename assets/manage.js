@@ -16,6 +16,10 @@
   let backgroundDialog = null;
   let metadataContext = null;
   let workerTimer = null;
+  let cleanupTimer = null;
+  let cleanupBusy = false;
+  const fileCleanups = new Map();
+  const cleanupNotice = $("#lse-file-cleanup");
   const flowDialog = $("#lse-flow-dialog");
   const captureDialog = $("#lse-capture-dialog");
   const backgroundTask = $("#lse-background-task");
@@ -216,6 +220,71 @@
     imports = [...new Map(rows.map((item) => [item.id, item])).values()];
     next = data.next;
     renderSites();
+    if (!more) {
+      for (const item of data.cleanups || []) fileCleanups.set(item.id, item);
+      renderFileCleanups();
+    }
+  }
+
+  function renderFileCleanups() {
+    cleanupNotice.hidden = !fileCleanups.size;
+    cleanupNotice.innerHTML = [...fileCleanups.values()]
+      .map((item) => {
+        const retry = ["failed", "paused"].includes(item.phase);
+        const status =
+          item.phase === "done"
+            ? "Files deleted " + item.deleted + " · Files kept " + item.kept
+            : item.phase === "failed"
+              ? "Files remaining " + item.failed
+              : item.phase === "paused"
+                ? item.error
+                : "Checking files " + item.checked + " of " + item.total + "…";
+        return (
+          '<div class="lse-actions"><span>' +
+          escapeHtml(item.title) +
+          " · " +
+          escapeHtml(status) +
+          "</span>" +
+          (retry
+            ? '<button type="button" class="button" data-cleanup-id="' +
+              escapeHtml(item.id) +
+              '">Retry file cleanup</button>'
+            : "") +
+          "</div>"
+        );
+      })
+      .join("");
+    if (!cleanupBusy && cleanupTimer === null) {
+      const next = [...fileCleanups.values()].find(
+        (item) => item.phase === "running",
+      );
+      if (next) {
+        cleanupTimer = setTimeout(() => {
+          cleanupTimer = null;
+          void cleanImportFiles(next);
+        }, 250);
+      }
+    }
+  }
+
+  async function cleanImportFiles(item, retry = false) {
+    if (cleanupBusy) return;
+    cleanupBusy = true;
+    try {
+      fileCleanups.set(
+        item.id,
+        await A.request("cleanup_import_files", { job: item.id, retry }),
+      );
+    } catch (error) {
+      fileCleanups.set(item.id, {
+        ...item,
+        phase: "paused",
+        error: error.message,
+      });
+    } finally {
+      cleanupBusy = false;
+      renderFileCleanups();
+    }
   }
 
   function renderTabs() {
@@ -570,8 +639,7 @@
     }
   }
 
-  async function remove(permanent = false) {
-    const imported = current;
+  async function remove(imported = current, permanent = false) {
     if (!imported || locked()) return;
     setLoading(true);
     message(
@@ -590,6 +658,7 @@
         consent: true,
         permanent,
         preserve_dependencies: !permanent,
+        background_cleanup: permanent,
         compact: true,
       });
       clearTarget();
@@ -601,17 +670,23 @@
       if (!current) imports = imports.filter((item) => item.id !== imported.id);
       selectedKey = current?.pages[0]?.key || null;
       render();
+      if (result.file_cleanup) {
+        fileCleanups.set(result.id, result.file_cleanup);
+        renderFileCleanups();
+      }
       const deleted = result.cleanup?.assets_removed?.length || 0;
       const retained = result.cleanup?.assets_kept?.length || 0;
       message(
         result.state === "removed"
           ? permanent
-            ? "Import deleted. " +
-              deleted +
-              " file(s) deleted." +
-              (retained
-                ? " " + retained + " shared or protected file(s) kept."
-                : "")
+            ? result.file_cleanup
+              ? "Import deleted."
+              : "Import deleted. " +
+                deleted +
+                " file(s) deleted." +
+                (retained
+                  ? " " + retained + " shared or protected file(s) kept."
+                  : "")
             : "Import moved to WordPress Trash. Media and the menu were kept for restoration."
           : "Some import items could not be removed. Review the import and try again.",
         result.state !== "removed",
@@ -808,7 +883,14 @@
     }
   });
   $("#lse-remove-import").addEventListener("click", () => remove());
-  $("#lse-delete-import").addEventListener("click", () => remove(true));
+  $("#lse-delete-import").addEventListener("click", () =>
+    remove(current, true),
+  );
+  cleanupNotice.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-cleanup-id]");
+    if (button)
+      void cleanImportFiles(fileCleanups.get(button.dataset.cleanupId), true);
+  });
   $("#lse-site-template-links").addEventListener("click", async (event) => {
     const button = event.target.closest("[data-lse-theme-part]");
     if (!button || !current || locked()) return;
