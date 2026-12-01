@@ -26,13 +26,30 @@ assert(
 );
 const raw = await readFile(fixturePath);
 const input = JSON.parse(raw);
-const expectedPages = new Set(
-  input.records.filter((item) => item.kind === "page").map((item) => item.url),
-).size;
+const manualSelection = process.env.LSE_SPEED_SELECT_TWO === "1";
+if (manualSelection) {
+  const index = input.records.findIndex(
+    (item) =>
+      item.kind === "page" &&
+      /\/catalogue\/[^/]+_\d+\/index\.html$/.test(item.url),
+  );
+  assert(index >= 0, "This check needs the frozen Books catalogue.");
+  const [detail] = input.records.splice(index, 1);
+  input.records.unshift(detail);
+  input.source = detail.url;
+}
+const expectedPages = manualSelection
+  ? 2
+  : new Set(
+      input.records
+        .filter((item) => item.kind === "page")
+        .map((item) => item.url),
+    ).size;
 const httpReplay = process.env.LSE_SPEED_DELIVERY === "http";
 const output = {
   source: input.source,
   fixtureDigest: createHash("sha256").update(raw).digest("hex"),
+  ...(process.env.LSE_SPEED_BUILD_SHA256 && { buildDigest: process.env.LSE_SPEED_BUILD_SHA256 }),
   expectedPages,
   condition: process.env.LSE_SPEED_CONDITION || "unspecified",
   captureDelivery: httpReplay
@@ -161,12 +178,23 @@ try {
   }
   if (process.env.LSE_SPEED_VERIFY_JOB) {
     Object.assign(output, JSON.parse(await readFile(destination, "utf8")));
+    assert.deepEqual(
+      output.versions,
+      versions,
+      "The live lab differs from the recorded build",
+    );
+
     assert.equal(
       output.fixtureDigest,
       createHash("sha256").update(raw).digest("hex"),
     );
     const saved = await rpc("status", { job: output.job });
     assert.equal(saved.state, "ready");
+    assert(output.nativeEditVerified, "No completed timed editor check to verify.");
+    if (output.errors.length) {
+      (output.verificationHistory ||= []).push([...output.errors]);
+      output.errors = [];
+    }
     await verifySavedPreviews({
       browser,
       context,
@@ -273,19 +301,72 @@ try {
     } else {
       await bindReplay(page);
     }
+    await page.evaluate(() => {
+      window.lseSpeedCaptureEvents = [];
+      const request = LSEAdmin.request;
+      LSEAdmin.request = async function (name, payload, ...more) {
+        const response = await request.call(this, name, payload, ...more);
+        if (
+          ["capture_batch", "capture_delivery"].includes(name) &&
+          Array.isArray(response.records) &&
+          !response.waiting
+        ) {
+          window.lseSpeedCaptureEvents.push({
+            at: performance.now(),
+            seq: response.seq,
+            records: response.records.length,
+            seedReady: !!response.seed_ready,
+            done: !!response.done,
+          });
+        }
+        return response;
+      };
+    });
     await page.locator("[data-export-open]").first().click();
     await page.locator("#lse-capture-url").fill(input.source);
     let selected;
     if (httpReplay) startCron();
+    const captureClock = await page.evaluate(() => performance.now());
     start = performance.now();
-    await page.locator("#lse-capture-import").click();
+    if (manualSelection) {
+      await page.evaluate(() => {
+        const original = LSEConverter.convert;
+        window.lseSpeedConvertedURLs = [];
+        LSEConverter.convert = async (project, page, ...options) => {
+          if (!page.elementor) {
+            lseSpeedConvertedURLs.push(page.url);
+            if (lseSpeedConvertedURLs.length === 2)
+              await new Promise((resolve) => {
+                window.lseSpeedReleaseConversion = resolve;
+              });
+          }
+          return original(project, page, ...options);
+        };
+      });
+      await page.locator("#lse-capture-start").click();
+      await page.locator("#lse-review").waitFor({ timeout: 120000 });
+      const all = page.locator("[data-page-key]");
+      output.pagesOffered = await all.count();
+      assert.equal(output.pagesOffered, 30);
+      assert.deepEqual(await page.evaluate(() => lseSpeedConvertedURLs), []);
+      await page.locator("#lse-all").uncheck();
+      await all.nth(0).check();
+      await all.nth(1).check();
+      await page.locator("#lse-import-background").click();
+    } else await page.locator("#lse-capture-import").click();
     let previousStatus;
     const deadline =
       start + Number(process.env.LSE_SPEED_TIMEOUT_MS || 1800000);
     while (performance.now() < deadline) {
       const ui = await page.evaluate(() => ({
-        job: LSEAdmin.job?.id,
+        job: LSECapture.streamJob || LSEAdmin.job?.id,
+        earlyLink: [...document.querySelectorAll("[data-lse-early-draft]")]
+          .find((link) => link.getClientRects().length)
+          ?.getAttribute("href"),
         busy: LSEAdmin.busy,
+        reportVisible: !!document
+          .getElementById("lse-final-report")
+          ?.getClientRects().length,
         problem: !document.querySelector("#lse-capture-copy").hidden
           ? document.querySelector("#lse-capture-status").textContent
           : !document.querySelector("#lse-error-item").hidden
@@ -308,14 +389,50 @@ try {
       }
       if (id) {
         const progress = await rpc("speed_progress", { job: id });
+        if (ui.earlyLink && !output.earlyEditorLink) {
+          output.earlyEditorLink = ui.earlyLink;
+          mark("earlyEditorLinkVisible");
+        }
+        if (ui.reportVisible && ui.job === id)
+          assert.equal(
+            progress.state,
+            "ready",
+            "Report appeared before saved import completion",
+          );
         if (progress.saved && !editorCheck) {
           mark("firstDraftSaved");
           editorCheck = (async () => {
             const edit = await context.newPage();
             try {
+              let editURL = progress.first.edit_url;
+              if (httpReplay && versions.version === "0.12.34") {
+                const link = page
+                  .locator("[data-lse-early-draft]:visible")
+                  .first();
+                await link.waitFor({ timeout: 60000 });
+                editURL = await link.getAttribute("href");
+                assert.equal(editURL, progress.first.edit_url);
+                output.earlyEditorLink = editURL;
+                mark("earlyEditorLinkVisible");
+              }
+              if (manualSelection) {
+                const link = page
+                  .locator("[data-lse-early-draft]:visible")
+                  .first();
+                await link.waitFor({ timeout: 30000 });
+                editURL = await link.getAttribute("href");
+                assert.equal(editURL, progress.first.edit_url);
+                await page.waitForFunction(
+                  () => !!window.lseSpeedReleaseConversion,
+                );
+                assert.equal(
+                  (await rpc("speed_progress", { job: id })).saved,
+                  1,
+                );
+              }
               assert.equal(
                 (
-                  await edit.goto(progress.first.edit_url, {
+                  await edit.goto(editURL, {
                     waitUntil: "domcontentloaded",
                   })
                 ).status(),
@@ -353,9 +470,26 @@ try {
                 })
                 .first()
                 .waitFor();
-              await title.fill(original);
+              if (manualSelection) {
+                await edit.evaluate(() => $e.run("document/save/draft"));
+                await edit.reload({ waitUntil: "domcontentloaded" });
+                await canvas
+                  .getByRole("heading", {
+                    name: "Benchmark editable heading",
+                    exact: true,
+                  })
+                  .first()
+                  .waitFor();
+                assert.equal(
+                  (await rpc("speed_progress", { job: id })).saved,
+                  1,
+                );
+                output.earlyEditedId = progress.first.id;
+              } else await title.fill(original);
               output.nativeEditVerified = true;
             } finally {
+              if (manualSelection)
+                await page.evaluate(() => window.lseSpeedReleaseConversion?.());
               await edit.close();
             }
           })().catch((e) => {
@@ -399,6 +533,33 @@ try {
       expectedPages,
     );
     assert.equal(job.media?.pending || 0, 0);
+    if (manualSelection) {
+      const first = job.pages.find((p) => p.id === output.earlyEditedId);
+      assert.equal(first?.source_url, input.source);
+      const retained = await rpc("test", { id: first.id });
+      assert(
+        JSON.stringify(retained.elements).includes(
+          "Benchmark editable heading",
+        ),
+      );
+      output.selectedConversions = await page.evaluate(
+        () => lseSpeedConvertedURLs,
+      );
+      assert.equal(output.selectedConversions.length, 2);
+      assert.deepEqual(
+        output.selectedConversions,
+        job.pages.map((p) => p.source_url),
+      );
+      output.earlyEditSurvived = true;
+    }
+    output.captureCheckpoints = await page.evaluate(
+      (start) =>
+        window.lseSpeedCaptureEvents.map(({ at, ...checkpoint }) => ({
+          ms: Math.round(at - start),
+          ...checkpoint,
+        })),
+      captureClock,
+    );
     output.requests = await page.evaluate(() => window.lseSpeedRequests);
     output.files = job.assets.length;
     output.reusedMedia = job.assets.filter((item) => item.reused).length;

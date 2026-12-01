@@ -484,6 +484,13 @@
       );
       const affectedPages = new Map();
       for (const [key, result] of Object.entries(reports)) {
+        if (result.stream_links?.pending_native)
+          addFinding(
+            (pageTitles.get(key) || key) +
+              " · " +
+              result.stream_links.pending_native +
+              " verified navigation field(s) are active in Elementor and preview. WordPress will finish storing them after the editor releases the draft.",
+          );
         if (result.fallbacks && Number.isFinite(result.native_widgets))
           addFinding(
             (pageTitles.get(key) || key) +

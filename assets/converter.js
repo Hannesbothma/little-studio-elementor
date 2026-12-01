@@ -462,24 +462,22 @@
         }
         page.html = doc.documentElement.outerHTML;
       }
-      for (const field of ["html", "css", "js"])
-        for (const m of page[field].matchAll(
+      for (const field of ["html", "css", "js"]) {
+        page[field] = page[field].replace(
           /data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([a-z0-9+/=]+)/gi,
-        )) {
-          if (extensions[m[1]] && !inline.has(m[0])) {
+          (uri, type) => {
+            const extension = extensions[type];
+            if (!extension) return uri;
+            if (inline.has(uri)) return inline.get(uri);
             const name =
-                "embedded-" + (inline.size + 1) + "." + extensions[m[1]],
+                "embedded-" + (inline.size + 1) + "." + extension,
               url = "https://little-studio-assets.invalid/embedded/" + name;
-            inline.set(m[0], url);
-            p.assets.push({ url, name, type: m[1], data: m[0] });
-          }
-        }
-    }
-    for (const page of p.pages) {
-      yield;
-      for (const field of ["html", "css", "js"])
-        for (const [uri, url] of inline)
-          page[field] = page[field].split(uri).join(url);
+            inline.set(uri, url);
+            p.assets.push({ url, name, type, data: uri });
+            return url;
+          },
+        );
+      }
     }
     const urls = new Set();
     for (const a of p.assets) {
@@ -2916,6 +2914,7 @@
       const floatedRows = new Map();
       const convertedFloatRows = new Set();
       const sourceOverflow = [];
+      const expandedBody = new Set();
       const sourceLabel = (node) => {
         const names = [node.id, ...node.classList].map((name) =>
           /^[a-zA-Z_][a-zA-Z0-9_-]{0,39}$/.test(name) ? name : "",
@@ -3641,7 +3640,18 @@
             insets.length
               ? "body"
               : "";
-          for (const inset of insets)
+          // An auto-width body can deliberately expand by its negative margins.
+          // Its children use that width for full-bleed images and wrapping.
+          // Keep this measured layout and clip its WordPress document wrapper.
+          const preserveBody =
+            options.preserveCSS &&
+            insets.length > 0 &&
+            d.body.computedStyleMap?.().get("width")?.toString() === "auto" &&
+            Math.abs(body.right - content) <= 2 &&
+            Math.abs(body.width + parseFloat(style.marginLeft) +
+              parseFloat(style.marginRight) - viewport) <= 2;
+          if (preserveBody) expandedBody.add(width);
+          else for (const inset of insets)
             d.body.style.setProperty(inset, "0", "important");
           if (layoutDevices.has(width)) {
             overflow = {
@@ -3649,7 +3659,8 @@
               viewport,
               content,
               edge,
-              rootMarginsReset: insets.length > 0,
+              rootMarginsReset: !preserveBody && insets.length > 0,
+              expandedBody: preserveBody,
             };
             sourceOverflow.push(overflow);
           }
@@ -3743,6 +3754,10 @@
           }
           if (entry.widget === "slides")
             props.slides = slideAppearance(entry.node, w);
+          if (entry.widget === "icon" && entry.tag === "svg") {
+            props.iconFill = s.fill;
+            props.iconStroke = s.stroke;
+          }
           if (entry.widget === "nested-tabs")
             props.tabs = tabAppearance(
               entry.node,
@@ -4055,6 +4070,22 @@
       let css = options.preserveCSS
         ? sourceSheets.map((sheet) => fontFaces(sheet.cssRules)).join("")
         : "";
+      // A converted body is a nested Elementor container. Core normally caps
+      // its width at 100%, which would reintroduce gutters even at width:auto.
+      for (let index = 0; index < widths.length; index++) {
+        if (!expandedBody.has(widths[index])) continue;
+        const first = index;
+        while (expandedBody.has(widths[index + 1])) index++;
+        const range = [];
+        if (first > 0) range.push("(max-width:" + widths[first] + "px)");
+        if (index + 1 < widths.length)
+          range.push("(width > " + widths[index + 1] + "px)");
+        const document = "__LSE_SCOPE__ .elementor";
+        const rules =
+          document + ":has(> .lse-imported-site){overflow-x:clip}" +
+          document + " > .lse-imported-site{width:auto;max-width:none}";
+        css += range.length ? "@media " + range.join(" and ") + "{" + rules + "}" : rules;
+      }
       if ([...canvasColors.values()].some((color) => color !== transparent)) {
         let previous;
         for (const [width, color] of canvasColors) {
@@ -4673,6 +4704,10 @@
             widget,
           );
           const sourceValues = {};
+          if (s.iconFill) {
+            sourceValues["icon-fill"] = s.iconFill;
+            sourceValues["icon-color"] = s.color;
+          }
           const sourceVariable = (name) => "var(--lse-source-" + name + ")";
           const inlineRow =
             !s.display.includes("flex") &&
@@ -4745,6 +4780,15 @@
                   : null;
           if (suffix !== null) {
             const target = element.settings;
+            if (s.iconFill) {
+              if (!suffix)
+                target.primary_color = options.preserveCSS
+                  ? sourceVariable("icon-fill")
+                  : s.iconFill;
+              if (parseFloat(s.height) > 0) target["size" + suffix] = px(s.height);
+              if (!suffix && parseFloat(s.width) !== parseFloat(s.height))
+                target.fit_to_size = "yes";
+            }
             if (widget === "icon-box") {
               const icon = s.iconBox;
               if (Number.isFinite(icon.size) && icon.size > 0)
@@ -5342,6 +5386,8 @@
             }
           }
           let declarations = [];
+          if (s.iconFill && safeValue(s.iconFill))
+            declarations.push("fill:" + s.iconFill);
           for (const [name, value] of Object.entries(sourceValues))
             if (value && safeValue(value))
               declarations.push("--lse-source-" + name + ":" + value);
@@ -5413,6 +5459,11 @@
                   inner.push(property + ":" + value);
               }
             }
+            if (s.iconFill) {
+              inner = ["color:var(--lse-source-icon-color)"];
+              if (s.iconStroke && safeValue(s.iconStroke))
+                inner.push("stroke:" + s.iconStroke);
+            }
           }
           const properties = (list) =>
               new Map(
@@ -5445,7 +5496,9 @@
               ? selector +
                 (widget === "image"
                   ? " img{"
-                  : " :where(.elementor-heading-title,.elementor-button,.elementor-widget-container){") +
+                  : s.iconFill
+                    ? " .elementor-icon svg{"
+                    : " :where(.elementor-heading-title,.elementor-button,.elementor-widget-container){") +
                 changedInner.join(";") +
                 "}"
               : "");
@@ -5671,7 +5724,7 @@
       }
       const excluded = new Set(regions.map((region) => region.id));
       const layoutReview = sourceOverflow.map(
-        ({ width, viewport, content, edge, rootMarginsReset }) =>
+        ({ width, viewport, content, edge, rootMarginsReset, expandedBody }) =>
           "Source horizontal overflow: " +
           width +
           "px: " +
@@ -5680,7 +5733,9 @@
           viewport +
           "px viewport" +
           (edge ? "; element at right edge: " + edge : "") +
-          (rootMarginsReset
+          (expandedBody
+            ? "; negative body margins preserved inside the imported viewport"
+            : rootMarginsReset
             ? "; negative body margins removed during conversion"
             : ""),
       );

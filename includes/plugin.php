@@ -148,7 +148,10 @@ final class LSE_Plugin
                                 ],
                                 200,
                             );
-                        } catch (Throwable $error) {
+                            if (!empty($input['stage_only']) && !empty($response->get_data()['data']['stream'])) {
+                            LSE_Spool::kick();
+                        }
+                    } catch (Throwable $error) {
                             $response = new WP_REST_Response(
                                 [
                                     'success' => false,
@@ -206,6 +209,10 @@ final class LSE_Plugin
             'asset_lookup',
             'media_process',
             'media_skip',
+            'stream_prepare',
+            'stream_append',
+            'stream_seal',
+            'stream_cancel',
             'resume_prepared',
             'stage_page',
             'renderer',
@@ -356,6 +363,7 @@ final class LSE_Plugin
                         in_array(
                             $action,
                             [
+                                'stream_seal',
                                 'background_start',
                                 'background_status',
                                 'background_decide',
@@ -365,6 +373,9 @@ final class LSE_Plugin
                             true,
                         )
                     ) {
+                        LSE_Spool::kick();
+                    }
+                    if ($action === 'stage_page' && !empty($result['stream'])) {
                         LSE_Spool::kick();
                     }
                     self::send(true, $result);
@@ -888,7 +899,7 @@ final class LSE_Plugin
                 <div class="lse-dialog-body">
                     <p>Enter a public website address to prepare its pages and media for import.</p>
                     <label class="lse-field">Website address<input id="lse-capture-url" type="url" placeholder="https://your-website.com" required maxlength="2048"></label>
-                    <p id="lse-capture-status" class="lse-notice" role="status" aria-live="polite"></p>
+                    <p id="lse-capture-status" class="lse-notice" role="status" aria-live="polite"></p><a class="button" data-lse-early-draft target="_blank" rel="noopener" hidden>Open in Elementor</a>
                 </div>
                 <footer class="lse-dialog-actions"><button type="button" class="button" data-lse-background hidden>Run in background</button><button type="button" class="button" id="lse-capture-copy" hidden>Copy report</button><button type="button" class="button" id="lse-capture-retry" hidden>Retry</button><button type="button" class="button" id="lse-capture-skip" hidden>Skip this page and continue</button><button type="button" class="button" id="lse-capture-resume" hidden>Resume scan</button><button type="button" class="button" id="lse-render-submit" hidden>Import all pages on my computer</button><button type="button" class="button" id="lse-capture-background">Scan in background</button><button type="submit" class="button" id="lse-capture-start">Scan website</button><button type="button" class="button button-primary" id="lse-capture-import">Import website</button></footer>
             </form>

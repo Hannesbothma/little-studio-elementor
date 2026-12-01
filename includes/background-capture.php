@@ -29,10 +29,15 @@ trait LSE_Background_Capture
         set_transient(self::delivery_key($id), $state, DAY_IN_SECONDS);
     }
 
-    private static function start_delivery($id, $url)
+    private static function start_delivery($id, $url, $early_page = false)
     {
         $args = [get_current_user_id(), $id];
-        self::store_delivery($id, ['url' => $url, 'seq' => 0, 'attempts' => 0]);
+        self::store_delivery($id, [
+            'url' => $url,
+            'early_page' => $early_page,
+            'seq' => 0,
+            'attempts' => 0,
+        ]);
         try {
             LSE_Spool::schedule('lse_scan_prune', $args, DAY_IN_SECONDS);
             LSE_Spool::schedule('lse_scan_work', $args);
@@ -69,7 +74,11 @@ trait LSE_Background_Capture
         $id = get_user_meta(get_current_user_id(), '_lse_capture', true);
         $state = self::delivery_session($id);
         return $state && !get_transient(self::key($id) . '_cancelled')
-            ? ['capture' => $id, 'url' => $state['url']]
+            ? [
+                'capture' => $id,
+                'url' => $state['url'],
+                'early_page' => !empty($state['early_page']),
+            ]
             : [];
     }
 
@@ -160,45 +169,63 @@ trait LSE_Background_Capture
                 ) {
                     return;
                 }
-                $from = $state['seq'];
-                try {
-                    if (++$state['attempts'] > 3) {
-                        throw new RuntimeException(
-                            'The host stopped scanning this batch repeatedly.',
-                        );
-                    }
-                    self::store_delivery($id, $state);
-                    LSE_Spool::schedule('lse_scan_work', $args, 180);
-                    $step = LSE_Spool::read('scan-' . $id, (string) $from);
-                    if (!$step) {
-                        $step = self::capture_batch([
-                            'capture' => $id,
-                            'seq' => $from,
-                        ]);
-                        if ($step['seq'] !== $from || $step['done']) {
-                            LSE_Spool::write(
-                                'scan-' . $id,
-                                (string) $from,
-                                $step,
+                // One additional checkpoint fits a fast worker invocation. Always yield
+                // the seed immediately and leave the recovery event in place until commit.
+                $budget = LSE_Importer::batch_seconds();
+                $started = microtime(true);
+                for ($batch = 0; $batch < 2; ++$batch) {
+                    $from = $state['seq'];
+                    $seed_ready = false;
+                    try {
+                        if (++$state['attempts'] > 3) {
+                            throw new RuntimeException(
+                                'The host stopped scanning this batch repeatedly.',
                             );
                         }
+                        self::store_delivery($id, $state);
+                        LSE_Spool::schedule('lse_scan_work', $args, 180);
+                        $step = LSE_Spool::read('scan-' . $id, (string) $from);
+                        if (!$step) {
+                            $step = self::capture_batch(
+                                ['capture' => $id, 'seq' => $from],
+                                $budget - (microtime(true) - $started),
+                            );
+                            if ($step['seq'] !== $from || $step['done']) {
+                                LSE_Spool::write(
+                                    'scan-' . $id,
+                                    (string) $from,
+                                    $step,
+                                );
+                            }
+                        }
+                        $state['seq'] = $step['seq'];
+                        $state['done'] = $step['done'];
+                        $state['message'] =
+                            $step['message'] ?? 'Scanning the source website…';
+                        $state['attempts'] = 0;
+                        $seed_ready = !empty($step['seed_ready']);
+                        unset($step);
+                    } catch (Throwable $error) {
+                        $state['error'] = LSE_Import_Error::clip(
+                            $error->getMessage(),
+                            1600,
+                        );
                     }
-                    $state['seq'] = $step['seq'];
-                    $state['done'] = $step['done'];
-                    $state['message'] =
-                        $step['message'] ?? 'Scanning the source website…';
-                    $state['attempts'] = 0;
-                } catch (Throwable $error) {
-                    $state['error'] = LSE_Import_Error::clip(
-                        $error->getMessage(),
-                        1600,
-                    );
+                    if (get_transient(self::key($id) . '_cancelled')) {
+                        self::clear_capture($id);
+                        return;
+                    }
+                    self::store_delivery($id, $state);
+                    if (
+                        $state['seq'] === $from ||
+                        !empty($state['done']) ||
+                        isset($state['error']) ||
+                        $seed_ready ||
+                        microtime(true) - $started >= $budget / 2
+                    ) {
+                        break;
+                    }
                 }
-                if (get_transient(self::key($id) . '_cancelled')) {
-                    self::clear_capture($id);
-                    return;
-                }
-                self::store_delivery($id, $state);
                 wp_clear_scheduled_hook('lse_scan_work', $args);
                 if (empty($state['done']) && !isset($state['error'])) {
                     LSE_Spool::schedule('lse_scan_work', $args);

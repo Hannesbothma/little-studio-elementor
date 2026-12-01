@@ -122,14 +122,51 @@
       ? type
       : "";
   };
+  async function pageMetadata(record, doc) {
+    const pageTitle =
+      doc.title.trim() || doc.querySelector("h1")?.textContent.trim();
+    const title = (pageTitle || new URL(record.url).pathname || "Home").slice(
+      0,
+      300,
+    );
+    const key = "page-" + (await hash(encoder.encode(record.url))).slice(0, 20);
+    let path = new URL(record.url).pathname;
+    try {
+      path = decodeURIComponent(path);
+    } catch {
+      // A malformed URL escape should not discard the rest of the capture.
+    }
+    const slug =
+      path
+        .toLowerCase()
+        .replace(/^\/+|\/+$/g, "")
+        .replace(/[^a-z0-9-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 150) || "home";
+    return { key, title, slug, url: record.url, parent_key: "" };
+  }
+  // Only the first package (the seed) populates this capture-local cache.
+  // A final inventory can bind an alias to a different response, so validate
+  // the final URL, MIME type and original bytes before reusing any result.
+  const packageCache = () => ({
+    files: new Map(),
+    sheets: new Map(),
+    scripts: new Map(),
+    prepared: false,
+  });
+  const sameRecord = (a, b) =>
+    a === b ||
+    (a && b && a.url === b.url && a.type === b.type && a.data === b.data);
   async function packageWebsite(
     source,
     records,
     warnings = [],
     onStage = () => {},
     failedResources = [],
+    cache = null,
   ) {
     const pause = M.browserTimeSlice();
+    const remember = cache && !cache.prepared;
     source = absolute(source, source);
     const resources = new Map(),
       assets = [],
@@ -251,33 +288,41 @@
         notes.add("External file needs review: " + url);
         return url + fragment;
       }
-      let body = bytes(record.data);
-      let data = "data:" + type + ";base64," + record.data;
-      if (type === "image/svg+xml") {
-        const svg = new TextDecoder().decode(body);
-        // Discard legacy external SVG DTD identifiers as text, before any
-        // browser or WordPress parser sees the document.
-        const cleaned = svg.replace(
-          /^(\s*(?:<\?xml[^?]*\?>\s*)?)<!DOCTYPE\s+svg(?:\s+PUBLIC\s+(?:"[^"]*"|'[^']*')\s+(?:"[^"]*"|'[^']*')|\s+SYSTEM\s+(?:"[^"]*"|'[^']*'))?\s*>/i,
-          "$1",
-        );
-        if (/<!DOCTYPE|<!ENTITY/i.test(cleaned)) {
-          notes.add(
-            "An SVG with document declarations was left external: " + url,
+      const fileKey = type + " " + (record.url || url);
+      const known = cache?.files.get(fileKey);
+      let data, digest;
+      if (known && sameRecord(known.record, record)) {
+        ({ data, digest } = known);
+      } else {
+        let body = bytes(record.data);
+        data = "data:" + type + ";base64," + record.data;
+        if (type === "image/svg+xml") {
+          const svg = new TextDecoder().decode(body);
+          // Discard legacy external SVG DTD identifiers as text, before any
+          // browser or WordPress parser sees the document.
+          const cleaned = svg.replace(
+            /^(\s*(?:<\?xml[^?]*\?>\s*)?)<!DOCTYPE\s+svg(?:\s+PUBLIC\s+(?:"[^"]*"|'[^']*')\s+(?:"[^"]*"|'[^']*')|\s+SYSTEM\s+(?:"[^"]*"|'[^']*'))?\s*>/i,
+            "$1",
           );
-          return url + fragment;
+          if (/<!DOCTYPE|<!ENTITY/i.test(cleaned)) {
+            notes.add(
+              "An SVG with document declarations was left external: " + url,
+            );
+            return url + fragment;
+          }
+          if (cleaned !== svg) {
+            body = encoder.encode(cleaned);
+            data = await new Promise((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(reader.result);
+              reader.onerror = () => reject(reader.error);
+              reader.readAsDataURL(new Blob([body], { type }));
+            });
+          }
         }
-        if (cleaned !== svg) {
-          body = encoder.encode(cleaned);
-          data = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = () => reject(reader.error);
-            reader.readAsDataURL(new Blob([body], { type }));
-          });
-        }
+        digest = await hash(body);
+        if (remember) cache.files.set(fileKey, { record, data, digest });
       }
-      const digest = await hash(body);
       if (byHash.has(type + digest)) {
         const existing = byHash.get(type + digest);
         assetMap.set(url, existing);
@@ -349,7 +394,12 @@
         );
       }
     }
-    const css = async (input, base, stack = []) => {
+    const css = async (input, base, stack = [], dependencies = null) => {
+      const read = (url) => {
+        const record = resources.get(url);
+        dependencies?.records.set(url, record);
+        return record;
+      };
       // Yield before recursive imports; valid deep acyclic stylesheets have no arbitrary cutoff.
       await Promise.resolve();
       input = input.replace(/@font-face\s*\{[^{}]*\}/gi, (face) => {
@@ -357,7 +407,7 @@
         if (
           !sources.some((token) => {
             const url = absolute(token.value, base),
-              record = resources.get(url);
+              record = read(url);
             return record && mediaType(record, url)?.startsWith("font/");
           })
         )
@@ -379,22 +429,37 @@
         );
       });
       return M.replaceCSSReferences(input, async (token) => {
-        if (token.kind === "url")
-          return "url(" + JSON.stringify(await asset(token.value, base)) + ")";
+        if (token.kind === "url") {
+          const output = await asset(token.value, base);
+          if (
+            dependencies &&
+            token.value &&
+            !token.value.startsWith("#") &&
+            !token.value.startsWith("data:")
+          ) {
+            const url = absolute(token.value, base);
+            read(url);
+            if (assetMap.has(url)) dependencies.files.push([token.value, base]);
+            else dependencies.complete = false;
+          }
+          return "url(" + JSON.stringify(output) + ")";
+        }
         const url = absolute(token.value, base),
-          record = resources.get(url);
+          record = read(url);
         if (!record || record.type !== "text/css") {
+          if (dependencies) dependencies.complete = false;
           notes.add(
             "A stylesheet import could not be packaged: " + (url || base),
           );
           return "";
         }
         if (stack.includes(url)) {
+          if (dependencies) dependencies.complete = false;
           notes.add("A circular stylesheet import was omitted: " + url);
           return "";
         }
         return M.importConditions(
-          await css(text(record), record.url, [...stack, url]),
+          await css(text(record), record.url, [...stack, url], dependencies),
           token.condition,
         );
       });
@@ -402,6 +467,31 @@
     // Nested imports depend on their ancestry when a stylesheet has a cycle.
     // Only share the completed top-level result for the same requested URL.
     const stylesheets = new Map();
+    async function stylesheet(url, sheet) {
+      if (stylesheets.has(url)) return stylesheets.get(url);
+      const saved = cache?.sheets.get(url);
+      let content;
+      if (
+        saved &&
+        [...saved.records].every(([href, record]) =>
+          sameRecord(record, resources.get(href)),
+        )
+      ) {
+        // Re-register in source order to preserve filenames, asset ordering and
+        // the final project's self-contained media even when CSS is reused.
+        for (const [value, base] of saved.files) await asset(value, base);
+        content = saved.content;
+      } else {
+        const dependencies = remember
+          ? { records: new Map([[url, sheet]]), files: [], complete: true }
+          : null;
+        content = await css(text(sheet), sheet.url, [url], dependencies);
+        if (dependencies?.complete)
+          cache.sheets.set(url, { ...dependencies, content });
+      }
+      stylesheets.set(url, content);
+      return content;
+    }
     const scriptText = new WeakMap();
     const output = [],
       navigation = [];
@@ -411,9 +501,12 @@
       const turn = pause();
       if (turn) await turn;
       const doc = new DOMParser().parseFromString(text(record), "text/html");
-      const pageTitle =
-        doc.title.trim() || doc.querySelector("h1")?.textContent.trim();
-      contextTitle = pageTitle || new URL(record.url).hostname;
+      const metadata = await pageMetadata(record, doc);
+      const { title } = metadata;
+      contextTitle =
+        doc.title.trim() ||
+        doc.querySelector("h1")?.textContent.trim() ||
+        new URL(record.url).hostname;
       notesFor(doc);
       function notesFor(document) {
         for (const warning of M.prepareSource(document)) notes.add(warning);
@@ -432,8 +525,7 @@
       );
       await packageIcons(doc, base);
       if (index === 0) home = { doc, base };
-      const key =
-        "page-" + (await hash(encoder.encode(record.url))).slice(0, 20);
+
       const styles = [],
         scripts = [];
       for (const node of [
@@ -450,9 +542,7 @@
           const url = absolute(node.getAttribute("href"), base),
             sheet = resources.get(url);
           if (sheet?.type === "text/css") {
-            if (!stylesheets.has(url))
-              stylesheets.set(url, await css(text(sheet), sheet.url, [url]));
-            const content = stylesheets.get(url);
+            const content = await stylesheet(url, sheet);
             styles.push(
               node.media && node.media !== "all"
                 ? "@media " + node.media + "{" + content + "}"
@@ -493,7 +583,16 @@
             const url = absolute(script.getAttribute("src"), base),
               code = resources.get(url);
             if (code) {
-              if (!scriptText.has(code)) scriptText.set(code, text(code));
+              if (!scriptText.has(code)) {
+                const saved = cache?.scripts.get(url);
+                const decoded =
+                  saved && sameRecord(saved.record, code)
+                    ? saved.text
+                    : text(code);
+                scriptText.set(code, decoded);
+                if (remember)
+                  cache.scripts.set(url, { record: code, text: decoded });
+              }
               scripts.push(scriptText.get(code));
             } else notes.add("A script could not be packaged: " + url);
           } else scripts.push(script.textContent);
@@ -651,31 +750,10 @@
             } else el.removeAttribute(attr);
           }
       }
-      const title = (pageTitle || new URL(record.url).pathname || "Home").slice(
-        0,
-        300,
-      );
       const meta = (selector) =>
         (doc.querySelector(selector)?.getAttribute("content") || "").trim();
-      let path = new URL(record.url).pathname;
-      try {
-        path = decodeURIComponent(path);
-      } catch {
-        // A malformed URL escape should not discard the rest of the capture.
-      }
-      const slug =
-        path
-          .toLowerCase()
-          .replace(/^\/+|\/+$/g, "")
-          .replace(/[^a-z0-9-]+/g, "-")
-          .replace(/^-+|-+$/g, "")
-          .slice(0, 150) || "home";
       output.push({
-        key,
-        title,
-        slug,
-        url: record.url,
-        parent_key: "",
+        ...metadata,
         ...(queryAliases.has(record.url) && {
           url_aliases: queryAliases.get(record.url),
         }),
@@ -797,6 +875,7 @@
       if (known && known.data === asset.data)
         capturedAssetHashes.set(asset, known);
     }
+    if (cache) cache.prepared = true;
     return project;
   }
   async function websiteDownload(project) {
@@ -962,12 +1041,21 @@
   const checkpointKey = "lse-scan:" + LSE_CONFIG.ajax + ":" + LSE_CONFIG.userId;
   const scanLifetime = 60 * 60 * 1000;
   let checkpointDB;
-  function scanState(state) {
+  function scanState(state, replaces) {
     try {
       if (state === null) localStorage.removeItem(checkpointKey);
-      if (state) localStorage.setItem(checkpointKey, JSON.stringify(state));
-      const saved = JSON.parse(localStorage.getItem(checkpointKey) || "null");
-      return saved?.expires > Date.now() ? saved : null;
+      const stored = JSON.parse(localStorage.getItem(checkpointKey) || "null");
+      const saved = stored?.expires > Date.now() ? stored : null;
+      if (
+        state &&
+        (!saved ||
+          saved.capture === state.capture ||
+          saved.capture === replaces)
+      ) {
+        localStorage.setItem(checkpointKey, JSON.stringify(state));
+        return state;
+      }
+      return saved;
     } catch {
       return null;
     }
@@ -997,12 +1085,12 @@
         }),
     );
   }
-  const scanRange = (id) =>
-    IDBKeyRange.bound([id, 0], [id, Number.MAX_SAFE_INTEGER]);
-  function savedRecords(id) {
+  const scanRange = (id, through = Number.MAX_SAFE_INTEGER) =>
+    IDBKeyRange.bound([id, 0], [id, through]);
+  function savedRecords(id, through) {
     return scanStorage("readonly", (store) => {
       const records = [];
-      const request = store.openCursor(scanRange(id));
+      const request = store.openCursor(scanRange(id, through));
       request.onsuccess = () => {
         const cursor = request.result;
         if (!cursor) return;
@@ -1053,11 +1141,14 @@
     pending = false,
     pageDecision = null,
     failureReport = "",
+    clickedAt = 0,
     capturedCount = 0,
     capturedBytes = 0,
     durable = false,
     finalBatch = null,
-    background = false;
+    background = false,
+    streaming = null,
+    sharedPackage = null;
   const scanSummary = (phase) =>
     window.LSEReports.checkpoint({
       phase,
@@ -1099,7 +1190,23 @@
     form.querySelectorAll("input,select").forEach((el) => (el.disabled = busy));
     $("#lse-capture-close").textContent = busy ? "Cancel capture" : "Close";
   };
-  const cleanup = async () => {
+  const cleanup = async (cancelImport = false) => {
+    if (cancelImport && streaming?.job) {
+      const active = await A.request("status", { job: streaming.job }).catch(
+        (error) => {
+          if (/This import is unavailable to your account/.test(error.message))
+            return null;
+          throw error;
+        },
+      );
+      if (
+        active?.state === "importing" &&
+        !active.stream?.sealed &&
+        !active.stream?.cancelled
+      )
+        await A.streamRequest("stream_cancel", { job: streaming.job });
+    }
+    streaming = sharedPackage = null;
     const old = session;
     session = null;
     records = [];
@@ -1107,17 +1214,161 @@
     if (old) {
       await discardScan(old);
       try {
-        await A.request("capture_cancel", { capture: old });
+        await A.streamRequest("capture_cancel", { capture: old });
       } catch {}
     }
   };
-  async function run(resume = false, startOnServer = false, importNow = false) {
+  function saveStreamState() {
+    if (!streaming || !session) return;
+    const saved = scanState();
+    if (durable && saved?.capture === session) {
+      scanState({ ...saved, streaming });
+    } else if (background) {
+      // A quota failure still leaves all batches in the owner's WordPress spool.
+      scanState({
+        capture: session,
+        url: $("#lse-capture-url").value,
+        seq: 0,
+        count: 0,
+        bytes: 0,
+        importAfterScan: true,
+        background: true,
+        clickedAt,
+        streaming: { job: streaming.job, seedTiming: streaming.seedTiming },
+        expires: Date.now() + scanLifetime,
+      });
+    }
+  }
+  async function runStreamProject(project, timing, final) {
+    const name = new URL(project.capture.source).hostname + ".elementor.json";
+    await A.chooseProject(project, name, {
+      capturedWebsite: true,
+      showReview: false,
+      timing: {
+        ...timing,
+        elapsed_before_choose_ms: clickedAt
+          ? Math.max(0, Date.now() - clickedAt)
+          : 0,
+      },
+    });
+    if (A.project !== project)
+      throw Error("Could not prepare the captured pages for import.");
+    $("#lse-scripts").checked = false;
+    const result = await A.run({
+      background: true,
+      stream: {
+        capture: session,
+        job: streaming.job,
+        final,
+        revision: sequence + 1,
+        seedTiming: streaming.seedTiming,
+        onSeedTiming(snapshot) {
+          streaming.seedTiming = snapshot;
+          saveStreamState();
+        },
+        onJob(id) {
+          streaming.job = id;
+          saveStreamState();
+        },
+      },
+    });
+    if (!result)
+      throw Error(
+        "The capture import was not confirmed. Resume to check saved progress.",
+      );
+    return result;
+  }
+  async function saveSeed() {
+    const marker = streaming.seed;
+    const prefix = durable
+      ? await savedRecords(session, marker.from)
+      : records.slice(0, marker.count);
+    if (prefix.length !== marker.count)
+      throw Error("The saved seed page files are incomplete.");
+    const started = performance.now();
+    const project = await packageWebsite(
+      $("#lse-capture-url").value,
+      prefix,
+      Object.values(marker.meta.warnings || {}),
+      (phase) => {
+        status.textContent = phase;
+      },
+      marker.meta.failed_resources || [],
+      (sharedPackage ||= packageCache()),
+    );
+    project.capture.complete = false;
+    project.capture.failed_resources = marker.meta.failed_resources || [];
+    const packagingMs = Math.round(performance.now() - started);
+    dialog.close();
+    window.LSEManage?.scanCompleted();
+    const result = await runStreamProject(
+      project,
+      { capture: marker.meta.timing, packaging_ms: packagingMs },
+      false,
+    );
+    streaming.seedSaved = true;
+    streaming.packaging_ms = packagingMs;
+    saveStreamState();
+    window.LSEManage?.continueCapture();
+    const editable = result.pages.find((page) => page.done && !page.skipped);
+    status.textContent = editable
+      ? editable.title + " is ready to edit. Scanning remaining pages…"
+      : "Scanning remaining pages…";
+  }
+  async function appendDiscovered(batch) {
+    const stable = new Map();
+    for (const record of batch.records || []) {
+      if (
+        record.kind !== "page" ||
+        record.type !== "text/html" ||
+        new URL(record.url).search ||
+        stable.has(record.url)
+      )
+        continue;
+      const doc = new DOMParser().parseFromString(text(record), "text/html");
+      stable.set(record.url, await pageMetadata(record, doc));
+    }
+    if (stable.size)
+      await A.streamRequest("stream_append", {
+        job: streaming.job,
+        pages: [...stable.values()],
+        compact: true,
+        inventory_revision: batch.seq,
+      });
+    delete streaming.pendingFrom;
+    saveStreamState();
+  }
+  async function startCapture(input) {
+    // WordPress refuses competing starts before allocating the new capture.
+    // A lost response can already own a capture and must not be retried here.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await A.request("capture_start", input);
+      } catch (error) {
+        if (
+          attempt >= 4 ||
+          !/already processing a request/i.test(error.message)
+        )
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 200 * 2 ** attempt));
+      }
+    }
+  }
+  async function run(
+    resume = false,
+    startOnServer = false,
+    importNow = false,
+    checkedJob = null,
+  ) {
     if (busy || A.busy || window.LSEManage?.busy) return;
     if (!window.LSE_CONFIG?.elementor) {
       status.textContent = "Activate Elementor before scanning a website.";
       return;
     }
-    if (!resume) importAfterScan = importNow;
+    if (!resume) {
+      importAfterScan = importNow;
+      clickedAt = Date.now();
+    }
     busy = true;
     cancelled = false;
     copy.hidden = true;
@@ -1130,13 +1381,15 @@
         if (!saved.capture)
           throw Error("The scan checkpoint expired. Scan the website again.");
         session = saved.capture;
+        clickedAt = saved.clickedAt || 0;
         $("#lse-capture-url").value = saved.url;
         sequence = saved.seq ?? 0;
         capturedCount = saved.count ?? 0;
         capturedBytes = saved.bytes ?? 0;
         background = saved.background ?? saved.seq === undefined;
         durable = true;
-        importAfterScan = saved.importAfterScan === true;
+        streaming = saved.streaming || (saved.early_page ? {} : null);
+        importAfterScan = saved.importAfterScan === true || Boolean(streaming);
         if (saved.done) {
           const stored = await scanStorage("readonly", (store) =>
             store.get([session, saved.last]),
@@ -1149,32 +1402,80 @@
         }
       }
       if (!resume) {
-        await cleanup();
+        const previous = scanState();
+        if (!session && previous?.streaming?.job) {
+          streaming = previous.streaming;
+          session = previous.capture;
+        }
+        await cleanup(true);
+        streaming =
+          importNow &&
+          startOnServer &&
+          !window.LSEManage?.target &&
+          !new URLSearchParams(location.search).has("lse-render-task")
+            ? {}
+            : null;
         void pruneScans();
         sequence = capturedBytes = capturedCount = 0;
         finalBatch = null;
         durable = true;
         status.textContent = "Starting website scan…";
         scanSummary(status.textContent);
-        const job = await A.request("capture_start", {
+        const job = await startCapture({
           url: $("#lse-capture-url").value,
           background: startOnServer,
+          ...(streaming && { early_page: true }),
         });
         session = job.capture;
         background = !!job.background;
-        scanState({
-          capture: session,
-          background,
-          importAfterScan,
-          url: $("#lse-capture-url").value,
-          seq: 0,
-          count: 0,
-          bytes: 0,
-          expires: Date.now() + scanLifetime,
-        });
+        scanState(
+          {
+            capture: session,
+            background,
+            clickedAt,
+            streaming,
+            importAfterScan,
+            url: $("#lse-capture-url").value,
+            seq: 0,
+            count: 0,
+            bytes: 0,
+            expires: Date.now() + scanLifetime,
+          },
+          previous?.capture,
+        );
+      }
+      if (resume && streaming?.job) {
+        const saved =
+          checkedJob || (await A.request("status", { job: streaming.job }));
+        if (saved.stream.cancelled) {
+          await cleanup();
+          status.textContent =
+            "This import was cancelled. Its saved drafts are available in WordPress.";
+          return;
+        }
+        A.showEarlyDraft(
+          saved.pages.find((page) => page.done && !page.skipped),
+        );
+        if (saved.stream.sealed) {
+          A.setJob(saved);
+          await cleanup();
+          dialog.close();
+          window.dispatchEvent(
+            new CustomEvent("lse:import-saved", { detail: saved }),
+          );
+          return;
+        }
       }
       if (resume && background && !finalBatch)
         await A.request("capture_restart_worker", { capture: session });
+      if (streaming?.seed && !streaming.seedSaved) await saveSeed();
+      if (streaming?.pendingFrom !== undefined) {
+        const batch = await scanStorage("readonly", (store) =>
+          store.get([session, streaming.pendingFrom]),
+        );
+        if (!batch) throw Error("The saved scan batch expired.");
+        await appendDiscovered(batch);
+      }
       while (!cancelled) {
         pending = true;
         scanSummary(
@@ -1220,10 +1521,20 @@
             0,
           );
           sequence = step.seq;
+          if (streaming && step.seed_ready)
+            streaming.seed = {
+              from,
+              count: capturedCount,
+              meta: finalMetadata(step),
+            };
+          else if (streaming?.seedSaved && !step.done)
+            streaming.pendingFrom = from;
           if (durable)
             scanState({
               importAfterScan,
               last: from,
+              clickedAt,
+              streaming,
               capture: session,
               background,
               url: $("#lse-capture-url").value,
@@ -1234,6 +1545,10 @@
               expires: Date.now() + scanLifetime,
             });
         }
+        if (!durable && streaming) saveStreamState();
+        if (streaming?.seed && !streaming.seedSaved) await saveSeed();
+        else if (streaming?.pendingFrom !== undefined)
+          await appendDiscovered(step);
         if (step.done) {
           finalBatch = finalMetadata(step);
           if (cancelled) break;
@@ -1259,7 +1574,9 @@
               scanSummary(phase);
             },
             step.failed_resources || [],
+            sharedPackage,
           );
+          sharedPackage = null;
           if (durable) raw.length = 0;
           project.capture.failed_resources = step.failed_resources || [];
           project.capture.complete =
@@ -1270,6 +1587,20 @@
           const filename =
             new URL(project.capture.source).hostname + ".elementor.json";
           const packagingMs = Math.round(performance.now() - packagingStarted);
+          if (streaming?.seed) {
+            dialog.close();
+            window.LSEManage?.scanCompleted();
+            await runStreamProject(
+              project,
+              {
+                capture: step.timing,
+                packaging_ms: packagingMs + (streaming.packaging_ms || 0),
+              },
+              true,
+            );
+            await cleanup();
+            return;
+          }
           dialog.close();
           $("#lse-reset").click();
           window.LSEManage?.scanCompleted();
@@ -1277,7 +1608,13 @@
           await A.chooseProject(project, filename, {
             showReview: !importAfterScan,
             capturedWebsite: true,
-            timing: { capture: step.timing, packaging_ms: packagingMs },
+            timing: {
+              capture: step.timing,
+              packaging_ms: packagingMs,
+              elapsed_before_choose_ms: clickedAt
+                ? Math.max(0, Date.now() - clickedAt)
+                : 0,
+            },
           });
           if (A.project === project) {
             await cleanup();
@@ -1293,16 +1630,23 @@
         status.textContent = step.message;
         scanSummary(status.textContent);
       }
-      await cleanup();
-      status.textContent = "Scan cancelled. No WordPress pages were created.";
+      const keptDrafts = Boolean(streaming?.job);
+      await cleanup(true);
+      status.textContent = keptDrafts
+        ? "Capture cancelled. Saved drafts are available in WordPress."
+        : "Scan cancelled. No WordPress pages were created.";
       scanSummary(status.textContent);
     } catch (error) {
       pending = false;
       if (cancelled) {
-        await cleanup();
+        await cleanup(true);
         status.textContent = "Capture cancelled.";
         scanSummary(status.textContent);
       } else {
+        if (streaming?.job) {
+          $("#lse-flow-dialog").close();
+          if (!dialog.open) dialog.showModal();
+        }
         status.textContent = error.message;
         scanSummary(error.message);
         failureReport = [
@@ -1323,7 +1667,7 @@
             error.message,
           )
         )
-          await cleanup();
+          await cleanup(true);
         if (!session) records = [];
         retry.hidden = !session;
         copy.hidden = !!session;
@@ -1334,7 +1678,7 @@
       buttons();
     }
   }
-  function close() {
+  async function close() {
     if (busy) {
       cancelled = true;
       pageDecision?.("cancel");
@@ -1342,7 +1686,7 @@
         ? "Cancelling after the current request…"
         : "Cancelling…";
     } else {
-      cleanup();
+      await cleanup(true);
       dialog.close();
       window.LSEManage?.scanClosed();
     }
@@ -1430,6 +1774,7 @@
   function open() {
     if (A.busy || window.LSEManage?.busy) return;
     if (busy) return;
+    if (!streaming?.job) A.showEarlyDraft(null);
     status.textContent = "";
     copy.hidden = true;
     retry.hidden = true;
@@ -1533,10 +1878,56 @@
   });
   window.LSECapture = {
     packageWebsite,
+    packageCache,
     convertCapturedPage,
     getAssetHash(asset) {
       const known = capturedAssetHashes.get(asset);
       return known && known.data === asset.data ? known.hash : null;
+    },
+    get streamJob() {
+      return streaming?.job;
+    },
+    async resumeStream(job) {
+      if (busy || A.busy) return;
+      const capture = job.stream.capture_id;
+      const current = await A.request("status", { job: job.id });
+      if (current.stream.cancelled || current.stream.sealed) {
+        await discardScan(capture);
+        A.setJob(current);
+        window.dispatchEvent(
+          new CustomEvent("lse:import-saved", { detail: current }),
+        );
+        return;
+      }
+      const saved = scanState();
+      if (session && session !== capture)
+        throw Error("Another website scan is open in this tab.");
+      if (saved?.capture !== capture) {
+        const active = await A.request("capture_active", {});
+        if (
+          active.capture !== capture ||
+          scanState()?.capture !== saved?.capture
+        )
+          throw Error(
+            "This scan is no longer active. Resume the current website scan.",
+          );
+        scanState(
+          {
+            capture,
+            url: current.capture.source,
+            background: true,
+            importAfterScan: true,
+            streaming: { job: current.id },
+            seq: 0,
+            count: 0,
+            bytes: 0,
+            expires: Date.now() + scanLifetime,
+          },
+          saved?.capture,
+        );
+      }
+      if (!dialog.open) dialog.showModal();
+      await run(true, false, false, current);
     },
     hasCheckpoint(url) {
       return scanState()?.url === url;

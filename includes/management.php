@@ -711,26 +711,30 @@ trait LSE_Management
         }
         return [$index, $page, $post];
     }
-    private static function shared_stamps($id, &$cache = null)
+    private static function shared_stamps($id, &$cache = null, $template_ids = null)
     {
-        $tree = json_decode(
-            get_post_meta($id, '_elementor_data', true) ?: '[]',
-            true,
-        );
+        if ($template_ids === null) {
+            $tree = json_decode(
+                get_post_meta($id, '_elementor_data', true) ?: '[]',
+                true,
+            );
+            $found = [];
+            $walk = static function ($nodes) use (&$walk, &$found) {
+                foreach (is_array($nodes) ? $nodes : [] as $node) {
+                    if (($node['widgetType'] ?? '') === 'lse-shared') {
+                        $found[(int) ($node['settings']['template_id'] ?? 0)] = true;
+                    }
+                    $walk($node['elements'] ?? []);
+                }
+            };
+            $walk($tree);
+            $template_ids = array_keys($found);
+        }
         $stamps = [];
         $cache = $cache ?? [];
-        $walk = static function ($nodes) use (&$walk, &$stamps, &$cache) {
-            foreach (is_array($nodes) ? $nodes : [] as $node) {
-                if (($node['widgetType'] ?? '') === 'lse-shared') {
-                    $template = (int) ($node['settings']['template_id'] ?? 0);
-                    $stamps[$template] =
-                        $cache[$template] ??
-                        ($cache[$template] = self::stamp($template));
-                }
-                $walk($node['elements'] ?? []);
-            }
-        };
-        $walk($tree);
+        foreach ($template_ids as $template) {
+            $stamps[$template] = $cache[$template] ??= self::stamp($template);
+        }
         ksort($stamps);
         return $stamps;
     }

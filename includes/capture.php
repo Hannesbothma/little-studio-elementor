@@ -8,7 +8,7 @@ final class LSE_Capture
 {
     use LSE_Background_Capture;
 
-    private static function url($value, $base = '')
+    public static function url($value, $base = '')
     {
         if (!is_string($value) || strlen($value) > 2048) {
             return '';
@@ -185,20 +185,30 @@ final class LSE_Capture
             'warnings' => [],
             'truncated' => false,
         ];
-        // One live capture per administrator. Starting afresh discards only crawl metadata.
-        $previous = get_user_meta(get_current_user_id(), '_lse_capture', true);
-        if (
-            is_string($previous) &&
-            preg_match('/^[a-f0-9]{32}$/D', $previous)
-        ) {
-            self::capture_cancel(['capture' => $previous]);
+        // A direct import can use the first page while later links are still being crawled.
+        if (!empty($input['early_page'])) {
+            $job['later_pages'] = [];
         }
-        set_transient(self::key($id), $job, HOUR_IN_SECONDS);
-        update_user_meta(get_current_user_id(), '_lse_capture', $id);
-        $background = !empty($input['background']);
-        if ($background) {
-            self::start_delivery($id, $url);
-            LSE_Spool::kick();
+        // One live capture per administrator. A replacement closes any unsealed import and preserves its saved drafts.
+        $owner = get_current_user_id();
+        $lease = LSE_Locks::acquire('_lse_capture_start_' . $owner, 180);
+        try {
+            $previous = get_user_meta($owner, '_lse_capture', true);
+            if (
+                is_string($previous) &&
+                preg_match('/^[a-f0-9]{32}$/D', $previous)
+            ) {
+                self::capture_cancel(['capture' => $previous]);
+            }
+            set_transient(self::key($id), $job, HOUR_IN_SECONDS);
+            update_user_meta($owner, '_lse_capture', $id);
+            $background = !empty($input['background']);
+            if ($background) {
+                self::start_delivery($id, $url, !empty($input['early_page']));
+                LSE_Spool::kick();
+            }
+        } finally {
+            LSE_Locks::release($lease);
         }
         return [
             'capture' => $id,
@@ -250,7 +260,11 @@ final class LSE_Capture
             ++$job['pages'];
         }
         $job['seen'][$url] = true;
-        $job['queue'][] = [
+        $queue =
+            $kind === 'page' && isset($job['later_pages'])
+                ? 'later_pages'
+                : 'queue';
+        $job[$queue][] = [
             'url' => $url,
             'kind' => $kind,
             'depth' => $depth,
@@ -562,6 +576,10 @@ final class LSE_Capture
                 );
                 $job['seq'] = $seq;
             }
+            if (!$job['queue'] && isset($job['later_pages'])) {
+                $job['queue'] = $job['later_pages'];
+                unset($job['later_pages']);
+            }
             if (!$job['queue']) {
                 if (
                     isset($job['timing']) &&
@@ -790,7 +808,20 @@ final class LSE_Capture
                 count($job['queue']) -
                 1 +
                 (isset($job['pending_retry']) ? 1 : 0);
-            return [
+            $seed = [];
+            if ($remaining === 0 && !empty($job['later_pages'])) {
+                $seed = [
+                    'seed_ready' => true,
+                    'warnings' => $job['warnings'],
+                    'truncated' => $job['truncated'],
+                    'failed_resources' => array_values(
+                        $job['failed_resources'] ?? [],
+                    ),
+                    'timing' => ['started_ms' => $job['timing']['started_ms']],
+                ];
+            }
+            $remaining += count($job['later_pages'] ?? []);
+            return $seed + [
                 'done' => false,
                 'seq' => $job['seq'] + 1,
                 'record' => $record,
@@ -881,6 +912,7 @@ final class LSE_Capture
                         'truncated',
                         'failed_resources',
                         'timing',
+                        'seed_ready',
                     ]
                     as $field
                 ) {
@@ -894,7 +926,58 @@ final class LSE_Capture
             fclose($stream);
         }
     }
-    public static function capture_batch($input)
+    // Only a positive acknowledgement can bypass the JSONL replay. Bind its
+    // sequence to the durable length and final bytes, checking the file itself.
+    private static function acknowledged_checkpoint($cache, $seq)
+    {
+        if (
+            ($cache['through'] ?? null) !== $seq ||
+            !is_int($cache['from'] ?? null) ||
+            $cache['from'] >= $seq ||
+            !is_int($cache['size'] ?? null) ||
+            !is_int($cache['tail_size'] ?? null) ||
+            $cache['tail_size'] < 1 ||
+            $cache['tail_size'] > 128 ||
+            $cache['size'] < $cache['tail_size'] ||
+            !is_string($cache['proof'] ?? null)
+        ) {
+            return false;
+        }
+        $stream = is_file($cache['file']) ? fopen($cache['file'], 'rb') : false;
+        if (!$stream) {
+            return false;
+        }
+        try {
+            if (
+                (fstat($stream)['size'] ?? null) !== $cache['size'] ||
+                fseek($stream, -$cache['tail_size'], SEEK_END) !== 0
+            ) {
+                return false;
+            }
+            $tail = fread($stream, $cache['tail_size']);
+            return is_string($tail) &&
+                strlen($tail) === $cache['tail_size'] &&
+                hash_equals(
+                    $cache['proof'],
+                    self::checkpoint_proof(
+                        $cache['from'],
+                        $seq,
+                        $cache['size'],
+                        $tail,
+                    ),
+                );
+        } finally {
+            fclose($stream);
+        }
+    }
+    private static function checkpoint_proof($from, $through, $size, $tail)
+    {
+        return hash(
+            'sha256',
+            $from . ':' . $through . ':' . $size . ':' . $tail,
+        );
+    }
+    public static function capture_batch($input, $remaining_seconds = null)
     {
         $step_started = microtime(true);
         [$id] = self::load($input);
@@ -907,22 +990,24 @@ final class LSE_Capture
             $cache = get_transient(self::batch_key($id));
             $result = null;
             if (is_array($cache)) {
-                $previous = self::read_checkpoint($cache['file']);
-                if (!is_array($previous)) {
-                    throw new RuntimeException(
-                        'The temporary capture cache is unavailable. Restart the capture.',
-                    );
-                }
-                if (
-                    $seq === $previous['from'] &&
-                    ($previous['seq'] > $seq || $previous['done'])
-                ) {
-                    return $previous;
-                }
-                if ($seq !== $previous['seq']) {
-                    throw new RuntimeException(
-                        'Capture sequence changed. Start the capture again.',
-                    );
+                if (!self::acknowledged_checkpoint($cache, $seq)) {
+                    $previous = self::read_checkpoint($cache['file']);
+                    if (!is_array($previous)) {
+                        throw new RuntimeException(
+                            'The temporary capture cache is unavailable. Restart the capture.',
+                        );
+                    }
+                    if (
+                        $seq === $previous['from'] &&
+                        ($previous['seq'] > $seq || $previous['done'])
+                    ) {
+                        return $previous;
+                    }
+                    if ($seq !== $previous['seq']) {
+                        throw new RuntimeException(
+                            'Capture sequence changed. Start the capture again.',
+                        );
+                    }
                 }
                 $file = $cache['file'];
             } else {
@@ -949,13 +1034,9 @@ final class LSE_Capture
             ];
             // Persist an empty checkpoint before fetching. Every delivered resource has a replay copy
             // before the next one is acknowledged, including if PHP stops between resources.
-            if (
-                file_put_contents(
-                    $file,
-                    wp_json_encode($result) . "\n",
-                    LOCK_EX,
-                ) === false
-            ) {
+            $header = wp_json_encode($result) . "\n";
+            $size = strlen($header);
+            if (file_put_contents($file, $header, LOCK_EX) !== $size) {
                 throw new RuntimeException(
                     'The capture cache could not be written.',
                 );
@@ -967,7 +1048,7 @@ final class LSE_Capture
             );
             $started = microtime(true);
             $bytes = 0;
-            $budget = LSE_Importer::batch_seconds();
+            $budget = $remaining_seconds ?? LSE_Importer::batch_seconds();
             $waveRemaining = 0;
             for ($i = 0; $i < 32; ++$i) {
                 $fetch_ms = 0;
@@ -1017,28 +1098,35 @@ final class LSE_Capture
                 }
                 $result['message'] =
                     $step['message'] ?? 'Website capture complete.';
-                if ($step['done']) {
+                if ($step['done'] || !empty($step['seed_ready'])) {
+                    if (!empty($step['seed_ready'])) {
+                        $result['seed_ready'] = true;
+                    }
                     $result['warnings'] = $step['warnings'];
-                    $result['truncated'] = $step['truncated'];
+                    $result['truncated'] = $step['truncated'] ?? false;
                     $result['failed_resources'] =
                         $step['failed_resources'] ?? [];
                     if (isset($step['timing'])) {
                         $result['timing'] = $step['timing'];
                     }
                 }
-                if (
-                    file_put_contents(
-                        $file,
-                        wp_json_encode($step) . "\n",
-                        FILE_APPEND | LOCK_EX,
-                    ) === false
-                ) {
+                $line = wp_json_encode($step) . "\n";
+                $written = file_put_contents(
+                    $file,
+                    $line,
+                    FILE_APPEND | LOCK_EX,
+                );
+                if ($written !== strlen($line)) {
                     throw new RuntimeException(
                         'The capture checkpoint could not be saved. Restart the capture.',
                     );
                 }
+                $size += $written;
+                $tail = substr($line, -128);
+                unset($line);
                 if (
                     $step['done'] ||
+                    !empty($step['seed_ready']) ||
                     ($waveRemaining <= 0 &&
                         ($bytes >= 4 * MB_IN_BYTES ||
                             microtime(true) - $started >= $budget))
@@ -1046,6 +1134,23 @@ final class LSE_Capture
                     break;
                 }
             }
+            set_transient(
+                self::batch_key($id),
+                [
+                    'file' => $file,
+                    'from' => $seq,
+                    'through' => $result['seq'],
+                    'size' => $size,
+                    'tail_size' => strlen($tail),
+                    'proof' => self::checkpoint_proof(
+                        $seq,
+                        $result['seq'],
+                        $size,
+                        $tail,
+                    ),
+                ],
+                HOUR_IN_SECONDS,
+            );
             return $result;
         } finally {
             LSE_Locks::release($lock);
@@ -1057,6 +1162,7 @@ final class LSE_Capture
         if (!is_string($id) || !preg_match('/^[a-f0-9]{32}$/D', $id)) {
             throw new RuntimeException('Invalid capture session.');
         }
+        LSE_Importer::cancel_open_capture($id);
         set_transient(self::key($id) . '_cancelled', true, HOUR_IN_SECONDS);
         try {
             $lease = self::delivery_lease($id);

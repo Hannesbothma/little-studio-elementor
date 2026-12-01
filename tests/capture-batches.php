@@ -166,6 +166,64 @@ foreach ([33, 34, 35] as $total) {
     );
 }
 
+// A lost response always replays the append journal. Only a complete, verified
+// positive acknowledgement can use its compact metadata.
+$acknowledged = new ReflectionMethod(LSE_Capture::class, 'acknowledged_checkpoint');
+$journal_source = 'https://93.184.216.34/journal/';
+foreach (['legacy', 'missing-proof', 'extra-fragment', 'truncated', 'altered-tail'] as $failure) {
+    $requests = [];
+    $GLOBALS['capture_fixture'] = static function ($url) use ($journal_source, &$requests) {
+        $requests[] = $url;
+        $home = $url === $journal_source;
+        $body = $home ? '<main>' . implode('', array_map(
+            static fn($i) => '<img src="asset-' . $i . '.png">', range(1, 34)
+        )) . '</main>' : "asset\0" . $url;
+        return ['response' => ['code' => 200], 'headers' => ['content-type' => $home ? 'text/html' : 'image/png'], 'body' => $body];
+    };
+    $id = LSE_Capture::capture_start(['url' => $journal_source])['capture'];
+    $input = ['capture' => $id, 'seq' => 0];
+    $first = LSE_Capture::capture_batch($input);
+    $key = 'lse_capture_1_' . $id . '_batch';
+    $cache = get_transient($key);
+    $file = $cache['file'];
+    check($acknowledged->invoke(null, $cache, 32), 'A healthy journal was not accepted.');
+    check(!$acknowledged->invoke(null, $cache, 0), 'A lost response cannot skip replay.');
+    $lines = file($file);
+    $last_line = array_pop($lines);
+    if ($failure === 'legacy') {
+        set_transient($key, ['file' => $file], HOUR_IN_SECONDS);
+    } elseif ($failure === 'missing-proof') {
+        unset($cache['proof']);
+        set_transient($key, $cache, HOUR_IN_SECONDS);
+    } elseif ($failure === 'extra-fragment') {
+        file_put_contents($file, '{"record":', FILE_APPEND);
+    } elseif ($failure === 'truncated') {
+        file_put_contents($file, implode('', $lines) . substr($last_line, 0, -8));
+    } else {
+        // A metadata/length match alone must not authorize a modified tail.
+        file_put_contents($file, implode('', $lines) . str_replace(' queued.', ' queued!', $last_line));
+    }
+    check(!$acknowledged->invoke(null, get_transient($key), 32), 'Skipped journal validation after ' . $failure);
+    if ($failure === 'truncated') {
+        try {
+            LSE_Capture::capture_batch(['capture' => $id, 'seq' => 32]);
+            throw new RuntimeException('Accepted a missing resource after truncation.');
+        } catch (RuntimeException $error) {
+            check(str_contains($error->getMessage(), 'sequence changed'), $error->getMessage());
+        }
+    }
+    $count = count($requests);
+    $replayed = LSE_Capture::capture_batch($input);
+    $prefix = $failure === 'truncated' ? 31 : 32;
+    check($replayed['seq'] === $prefix && $replayed['records'] === array_slice($first['records'], 0, $prefix), 'Incorrect replay of ' . $failure);
+    check(count($requests) === $count, 'Replaying a durable record issued another request.');
+    $last = LSE_Capture::capture_batch(['capture' => $id, 'seq' => $prefix]);
+    $all = array_merge($replayed['records'], $last['records']);
+    check($last['done'] && $last['seq'] === 35 && $last['timing']['resources'] === 35, 'Lost sequence or counters after ' . $failure);
+    check(count($all) === 35 && array_slice($all, 0, 32) === $first['records'], 'Changed resource bytes after ' . $failure);
+    check(count($requests) === ($failure === 'truncated' ? 36 : 35), 'Unexpected requests while recovering ' . $failure);
+}
+
 // A direct step replay can occur if PHP stops before journaling the result.
 // Retrying an unacknowledged 503 must schedule only one retry.
 $attempts = 0;
@@ -212,3 +270,35 @@ check(
     $legacy['done'] && !isset($legacy['timing']),
     'Legacy capture gained incomplete metrics',
 );
+
+// A later page cannot delay the seed, even when it appears before style/image links in HTML.
+$calls = [];
+$GLOBALS['capture_fixture'] = static function ($url) use ($source, &$calls) {
+    $calls[] = $url;
+    [$type, $body] = match ($url) {
+        $source => ['text/html', '<html><head><link rel="stylesheet" href="site.css"></head><body><a href="later/">Later</a><img src="room.png"></body></html>'],
+        $source . 'later/' => ['text/html', '<main><h1>Later page</h1></main>'],
+        $source . 'site.css' => ['text/css', '@import url(nested.css);'],
+        $source . 'nested.css' => ['text/css', '@font-face {font-family:Test;src:url(test.woff2)}'],
+        default => ['application/octet-stream', 'fixture'],
+    };
+    return ['response' => ['code' => 200], 'headers' => ['content-type' => $type], 'body' => $body];
+};
+$id = LSE_Capture::capture_start(['url' => $source, 'early_page' => true])['capture'];
+$seq = 0;
+do {
+    $from = $seq;
+    $step = LSE_Capture::capture_batch(['capture' => $id, 'seq' => $from]);
+    $seq = $step['seq'];
+    check(!$step['done'], 'The seed checkpoint must precede the last page.');
+} while (empty($step['seed_ready']));
+check(in_array($source . 'test.woff2', $calls, true), 'The seed is missing a transitive font.');
+check(!in_array($source . 'later/', $calls, true), 'The capture fetched a later page before the seed was ready.');
+$requests = count($calls);
+check($step == LSE_Capture::capture_batch(['capture' => $id, 'seq' => $from]), 'Lost early-page acknowledgement changed the seed checkpoint.');
+check(count($calls) === $requests, 'Replaying the seed checkpoint issued another GET.');
+do {
+    $step = LSE_Capture::capture_batch(['capture' => $id, 'seq' => $seq]);
+    $seq = $step['seq'];
+} while (!$step['done']);
+check(count(array_keys($calls, $source . 'later/', true)) === 1, 'The remaining page was not captured exactly once.');

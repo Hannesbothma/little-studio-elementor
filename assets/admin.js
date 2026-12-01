@@ -194,11 +194,18 @@
       browserTiming &&
       payload?.job === job?.id &&
       payload?.job &&
-      ["page", "stage_page", "background_start", "finish"].includes(action)
+      [
+        "page",
+        "stage_page",
+        "background_start",
+        "finish",
+        "stream_append",
+        "stream_seal",
+      ].includes(action)
     ) {
-      payload = { ...payload, browser_timing: { ...browserTiming } };
+      payload = { browser_timing: { ...browserTiming }, ...payload };
     }
-    if (action === "prepare")
+    if (action === "prepare" || action === "stream_prepare")
       payload = { converter_version: config.conversionVersion, ...payload };
     if (action === "stage_page") payload = { ...payload, stage_only: true };
     const requestStarted = performance.now();
@@ -394,6 +401,23 @@
       }
     }
   }
+  async function streamRequest(action, payload) {
+    // All stream operations are idempotent. The capture worker and UI may
+    // briefly contend for this job while a page is being acknowledged.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await request(action, payload);
+      } catch (error) {
+        const temporary =
+          /already processing a request|confirmation timed out|connection to WordPress failed/i.test(
+            error.message,
+          );
+        if (!temporary || attempt >= 4) throw error;
+        if (browserTiming) browserTiming.retries++;
+        await new Promise((resolve) => setTimeout(resolve, 200 * 2 ** attempt));
+      }
+    }
+  }
   const journal = window.LSEReports.journal(config, (id, events) =>
     request("import_diagnostics", { job: id, events }),
   );
@@ -488,6 +512,11 @@
     for (;;) {
       if (attempt++ && browserTiming) browserTiming.retries++;
       try {
+        if (job?.stream && (action === "stage_page" || action === "page"))
+          return await streamRequest(
+            action,
+            action === "page" ? { ...payload, skip_css: approved } : payload,
+          );
         return await request(
           action,
           { ...payload, ...(action === "page" ? { skip_css: approved } : {}) },
@@ -840,7 +869,10 @@
     setBusy(true);
     selectionStarted = true;
     capturedWebsite = fromCapture;
-    selectionTiming = { ...timing, opened: performance.now() };
+    selectionTiming = {
+      ...timing,
+      opened: performance.now() - (timing.elapsed_before_choose_ms || 0),
+    };
     browserTiming = null;
     operationId =
       new URLSearchParams(location.search).get("lse-render-task") ||
@@ -1059,9 +1091,13 @@
       dialog.showModal();
     });
   }
-  async function run({ background = false, recovery = null } = {}) {
+  async function run({
+    background = false,
+    recovery = null,
+    stream = null,
+  } = {}) {
     if (busy || !project) return;
-    lastRun = { background, recovery };
+    lastRun = { background, recovery, stream };
     const audience =
       recovery?.newsletterAudience ||
       $("#lse-newsletter-audience")?.value.trim() ||
@@ -1087,7 +1123,7 @@
       !(await confirmReplacement(source.pages.length))
     )
       return;
-    showEarlyDraft(null);
+    if (!stream?.job) showEarlyDraft(null);
     setBusy(true);
     $("#lse-progress").hidden = false;
     $("#lse-review").hidden = true;
@@ -1160,73 +1196,102 @@
       pendingFingerprint = importIdentity;
       $("#lse-check").hidden = true;
       progress(1, "Preparing your protected WordPress drafts…");
-      job = recovery
-        ? await request("resume_prepared", {
-            job: recovery.id,
-            fingerprint: importIdentity,
-          })
-        : await request("prepare", {
-            timing: {
-              capture: selectionTiming?.capture,
-              packaging_ms: selectionTiming?.packaging_ms,
-              conversion_ms: selectionTiming?.conversion_ms,
-              elapsed_before_prepare_ms: Math.round(
-                performance.now() - (selectionTiming?.opened ?? selectedAt),
-              ),
-              selection_ms:
-                selectionTiming?.reviewOpened === undefined
-                  ? 0
-                  : Math.round(selectedAt - selectionTiming.reviewOpened),
-            },
-            fingerprint: importIdentity,
-            operation_id: operationId,
-            site_id: source.site_id,
-            target_job: target?.id || "",
-            newsletter_audience: audience,
-            expected_stamps: target
-              ? Object.fromEntries(
-                  target.pages.map((p) => [p.key, p.current_stamp]),
-                )
-              : {},
-            overwrite: $("#lse-overwrite").checked,
-            title: source.title,
-            pages: source.pages.map(
-              ({ key, title, slug, url, url_aliases, parent_key }) => ({
-                key,
-                title,
-                slug,
-                url,
-                url_aliases,
-                parent_key,
-              }),
-            ),
-            site: source.site,
-            capture: source.capture
-              ? {
-                  source: source.capture.source,
-                  complete: source.capture.complete !== false,
-                  failed_resources: source.capture.failed_resources || [],
-                  warnings: source.capture.warnings || [],
-                }
-              : null,
-            layout,
-            preserve_css: preserveCSS,
-            scripts: $("#lse-scripts").checked,
+      const settings = {
+        timing: {
+          capture: selectionTiming?.capture,
+          packaging_ms: selectionTiming?.packaging_ms,
+          conversion_ms: selectionTiming?.conversion_ms,
+          elapsed_before_prepare_ms: Math.round(
+            performance.now() - (selectionTiming?.opened ?? selectedAt),
+          ),
+          selection_ms:
+            selectionTiming?.reviewOpened === undefined
+              ? 0
+              : Math.round(selectedAt - selectionTiming.reviewOpened),
+        },
+        fingerprint: importIdentity,
+        operation_id: operationId,
+        site_id: source.site_id,
+        target_job: target?.id || "",
+        newsletter_audience: audience,
+        expected_stamps: target
+          ? Object.fromEntries(
+              target.pages.map((p) => [p.key, p.current_stamp]),
+            )
+          : {},
+        overwrite: $("#lse-overwrite").checked,
+        title: source.title,
+        pages: source.pages.map(
+          ({ key, title, slug, url, url_aliases, parent_key }) => ({
+            key,
+            title,
+            slug,
+            url,
+            url_aliases,
+            parent_key,
+          }),
+        ),
+        site: source.site,
+        capture: source.capture
+          ? {
+              source: source.capture.source,
+              complete: source.capture.complete !== false,
+              failed_resources: source.capture.failed_resources || [],
+              warnings: source.capture.warnings || [],
+            }
+          : null,
+        layout,
+        preserve_css: preserveCSS,
+        scripts: $("#lse-scripts").checked,
+      };
+      if (stream) {
+        const first = !stream.job;
+        job = first
+          ? await streamRequest("stream_prepare", {
+              ...settings,
+              capture_id: stream.capture,
+              inventory_revision: 0,
+            })
+          : await request("status", { job: stream.job });
+        stream.onJob(job.id);
+        if (job.stream?.cancelled)
+          throw Error("This streaming import was cancelled.");
+        if (stream.final && !job.stream.sealed) {
+          job = await streamRequest("stream_append", {
+            job: job.id,
+            pages: settings.pages,
+            site: settings.site,
+            capture: settings.capture,
+            timing: settings.timing,
+            ...(stream.seedTiming ? { browser_timing: stream.seedTiming } : {}),
+            inventory_revision: stream.revision,
           });
+        }
+      } else {
+        job = recovery
+          ? await request("resume_prepared", {
+              job: recovery.id,
+              fingerprint: importIdentity,
+            })
+          : await request("prepare", settings);
+      }
       journal.attach(job, true);
-      if (job.state === "ready" || job.background?.phase) {
+      if (
+        job.state === "ready" ||
+        (stream ? job.stream.sealed : job.background?.phase)
+      ) {
         result(job);
-        return;
+        return job;
       }
       if (
         job.state === "interrupted" ||
-        (!target && job.pages.length !== source.pages.length) ||
+        (!target && !stream && job.pages.length !== source.pages.length) ||
         job.pages.some((p) => !p.url || !p.edit_url)
       )
         throw Error(
           "Draft preparation stopped early. Remove this import’s unchanged drafts before starting it again.",
         );
-      if (!recovery) {
+      if (!recovery && !stream) {
         progress(2, "Saving a browser recovery copy…");
         try {
           await window.LSERecovery.save(job.id, project, {
@@ -1245,7 +1310,7 @@
           });
           localRecovery = true;
         } catch {}
-      } else {
+      } else if (recovery) {
         localRecovery = true;
       }
       progress(3, "Reading page image labels and fonts…");
@@ -1661,6 +1726,16 @@
           resources = M.resourceSession(source, job.map);
         await savePages(pendingPages, background, 40, 95);
       }
+      if (stream) {
+        if (stream.final) {
+          await streamRequest("stream_seal", { job: job.id });
+          job = await request("status", { job: job.id });
+          result(job);
+        } else if (browserTiming.requests) {
+          stream.onSeedTiming({ ...browserTiming });
+        }
+        return job;
+      }
       if (background) {
         await request("background_start", { job: job.id });
         job = await request("status", { job: job.id });
@@ -1705,6 +1780,7 @@
       status(e.message, true);
       $("#lse-current").textContent =
         "Import paused. Check saved progress before continuing. Completed drafts and uploaded files are kept.";
+      if (stream) throw e;
     } finally {
       resources?.dispose();
       setBusy(false);
@@ -1912,6 +1988,8 @@
   }
   window.LSEAdmin = {
     request,
+    streamRequest,
+    showEarlyDraft,
     resumeImport,
     copyReport,
     importReport: () => journal.report(job, project, originalFile),

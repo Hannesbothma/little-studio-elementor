@@ -132,7 +132,8 @@
     if (!backgroundDialog) return;
     const capture = backgroundDialog === captureDialog;
     const seed = backgroundTask.querySelector("[data-lse-early-draft]");
-    seed.hidden = capture || !seed.hasAttribute("href");
+    seed.hidden =
+      (capture && !window.LSECapture?.streamJob) || !seed.hasAttribute("href");
     const review = !capture && !$("#lse-review").hidden;
     $("#lse-background-status").textContent = (
       capture ? $("#lse-capture-status") : $("#lse-dialog-status")
@@ -549,6 +550,15 @@
     const label = $("#lse-saved-status");
     if (worker?.phase) {
       panel.hidden = false;
+      if (
+        worker.phase === "waiting" &&
+        checkpoint.stream &&
+        !checkpoint.stream.sealed
+      ) {
+        label.textContent = "Waiting for the remaining captured pages.";
+        $("#lse-resume-import").hidden = window.LSECapture?.busy === true;
+        return;
+      }
       if (worker.phase === "paused") {
         const issue = worker.error?.error;
         const page = checkpoint.pages.find(
@@ -982,7 +992,9 @@
   $("#lse-resume-import").addEventListener("click", async () => {
     if (!current || locked()) return;
     try {
-      await A.resumeImport(current.id);
+      if (current.stream && !current.stream.sealed)
+        await window.LSECapture.resumeStream(current);
+      else await A.resumeImport(current.id);
     } catch (error) {
       message(error.message, true);
     }
@@ -1147,6 +1159,13 @@
     },
     review,
     remove,
+    continueCapture() {
+      flowDialog.close();
+      if (backgroundDialog === flowDialog) {
+        backgroundDialog = captureDialog;
+        renderBackground();
+      } else if (!captureDialog.open) captureDialog.showModal();
+    },
     scanCompleted() {
       if (backgroundDialog === captureDialog) {
         backgroundDialog = flowDialog;

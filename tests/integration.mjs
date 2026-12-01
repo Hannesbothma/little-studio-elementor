@@ -817,8 +817,10 @@ try {
   );
   // The users' real exports are read, validated, and representative pages converted without changing the source files.
   const paths = [
-    "/run/media/hannes/Extreme SSD/AI/01-Projects/Hannes-Bothma/Website-JSON/round-02/hannes-bothma-website-clean.json",
-    "/run/media/hannes/Extreme SSD/AI/Little Studio/Little Studio Desktop/exports/opu-jewelry-gallery.website.json",
+    process.env.LSE_TEST_PORTFOLIO_EXPORT ||
+      "/run/media/hannes/Extreme SSD/AI/01-Projects/Hannes-Bothma/Website-JSON/round-02/hannes-bothma-website-clean.json",
+    process.env.LSE_TEST_GALLERY_EXPORT ||
+      "/run/media/hannes/Extreme SSD/AI/Little Studio/Little Studio Desktop/exports/opu-jewelry-gallery.website.json",
   ];
   const actual = [];
   for (const path of paths) {

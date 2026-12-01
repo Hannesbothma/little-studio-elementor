@@ -46,7 +46,7 @@ check(count($GLOBALS['requests'])===3,'Unsafe or excess resource was fetched');c
 LSE_Fetch::prime(['https://public.example/intercepted'],$validate);check(LSE_Fetch::get('https://public.example/intercepted')['body']==='intercepted','WP interception ignored');$GLOBALS['custom']=true;check(LSE_Fetch::concurrency()===1,'Custom HTTP handling did not select fallback');LSE_Fetch::prime(['https://public.example/custom'],$validate);$fallback=LSE_Fetch::get('https://public.example/custom');check($fallback['body']==='fallback'&&$fallback['args']['redirection']===0,'Custom host route lost');
 $GLOBALS['custom']=false;
 require '/capture-batches.php';
-echo json_encode(['publicOnlyPrefetch'=>true,'fourResourceBound'=>true,'noRedirectFollowing'=>true,'tlsVerification'=>true,'wordPressHooks'=>true,'consumeOnce'=>true,'customHostFallback'=>true,'captureBatchBoundary'=>true,'stableCaptureTimings'=>true]); }
+echo json_encode(['publicOnlyPrefetch'=>true,'fourResourceBound'=>true,'noRedirectFollowing'=>true,'tlsVerification'=>true,'wordPressHooks'=>true,'consumeOnce'=>true,'customHostFallback'=>true,'captureBatchBoundary'=>true,'stableCaptureTimings'=>true,'compactCheckpointRecovery'=>true]); }
 `,
   });
   assert.equal(r.exitCode, 0, r.errors);

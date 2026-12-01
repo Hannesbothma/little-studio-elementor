@@ -42,14 +42,117 @@ add_filter('wp_image_editors', static function ($editors) {
     }
     return ['LSE_Test_Image_Failure'];
 });
+// The editor wins a write after the reconciler read the current Elementor data.
+add_filter('query', static function ($sql) {
+    if (str_contains($sql, 'AND HEX(meta_value) = HEX(') && ($id = get_user_meta(get_current_user_id(), '_lse_test_link_race', true))) {
+        delete_user_meta(get_current_user_id(), '_lse_test_link_race');
+        $tree = json_decode(get_post_meta($id, '_elementor_data', true));
+        $tree[0]->settings->title = 'Edited during reconciliation';
+        update_post_meta($id, '_elementor_data', wp_slash(wp_json_encode($tree)));
+    }
+    return $sql;
+});
+// Simulate a stopped request after WordPress wrote the draft but before the import saved its ID.
+add_action('added_post_meta', static function ($meta_id, $post, $key) {
+    if ($key === '_lse_source_key' && get_user_meta(get_current_user_id(), '_lse_test_interrupt_reservation', true)) {
+        delete_user_meta(get_current_user_id(), '_lse_test_interrupt_reservation');
+        update_user_meta(get_current_user_id(), '_lse_test_interrupted_post', $post);
+        throw new RuntimeException('Interrupted draft reservation for recovery test.');
+    }
+}, 10, 3);
 // Installed only into a disposable Playground site; never included in plugin ZIPs.
 add_action( 'wp_ajax_lse_test', static function() {
     if ( ! current_user_can( 'manage_options' ) || ! check_ajax_referer( 'lse_import', 'nonce', false ) ) { wp_send_json_error( [ 'message' => 'Forbidden test request.' ], 403 ); }
     $input = json_decode( wp_unslash( $_POST['payload'] ?? '{}' ), true ); $id = (int) ( $input['id'] ?? 0 );
     try {
         switch ( $input['operation'] ?? 'inspect' ) {
+            case 'stream-media-digests':
+                $base = dirname(get_attached_file($id));
+                $sizes = [];
+                foreach (wp_get_attachment_metadata($id)['sizes'] ?? [] as $name => $file) {
+                    $sizes[$name] = ['width'=>$file['width'], 'height'=>$file['height'],
+                        'sha256'=>hash_file('sha256', $base . '/' . basename($file['file']))];
+                }
+                wp_send_json_success($sizes);
+            case 'stream-media-due':
+                wp_clear_scheduled_hook('lse_media_worker');
+                wp_schedule_single_event(time(), 'lse_media_worker');
+                wp_send_json_success(true);
+            case 'stream-media-tick':
+                $due = wp_next_scheduled('lse_media_worker');
+                $owner = get_current_user_id();
+                $before = count(get_option('_lse_image_queue', []));
+                $ran = false;
+                if ($due !== false && $due <= time()) {
+                    wp_unschedule_event($due, 'lse_media_worker');
+                    wp_set_current_user(0);
+                    $lock = !empty($input['contended']) ? LSE_Locks::acquire('_lse_media_worker_lock') : null;
+                    try { do_action('lse_media_worker'); } finally {
+                        if ($lock) LSE_Locks::release($lock);
+                        wp_set_current_user($owner);
+                    }
+                    $ran = true;
+                }
+                $next = wp_next_scheduled('lse_media_worker');
+                wp_send_json_success(['ran' => $ran, 'before' => $before, 'after' => count(get_option('_lse_image_queue', [])),
+                    'next_delay' => $next === false ? null : max(0, $next - time())]);
+            case 'stream-race-link-update':
+                update_user_meta(get_current_user_id(), '_lse_test_link_race', $id);
+                wp_send_json_success(true);
+            case 'stream-menu-items':
+                $items = wp_get_nav_menu_items($id) ?: [];
+                wp_send_json_success(array_map(static fn($item) => ['label' => $item->title, 'url' => $item->url, 'type' => $item->type], $items));
+            case 'stream-edit-fields':
+                $tree = json_decode(get_post_meta($id, '_elementor_data', true));
+                $tree[0]->settings->title = 'Edited independently';
+                $tree[0]->settings->link->url = 'https://editor.example/changed/';
+                update_post_meta($id, '_elementor_data', wp_slash(wp_json_encode($tree)));
+                wp_send_json_success(true);
+            case 'stream-open-editor':
+                update_post_meta($id, '_edit_lock', time() . ':' . get_current_user_id());
+                wp_send_json_success(true);
+            case 'stream-link-view':
+                $doc = \Elementor\Plugin::$instance->documents->get($id);
+                wp_send_json_success([
+                    'render' => \Elementor\Plugin::$instance->frontend->get_builder_content_for_display($id),
+                    'editor' => $doc->get_elements_raw_data(),
+                    'pending' => (bool) get_post_meta($id, '_lse_pending_stream_links', true),
+                ]);
+            case 'stream-save-open-document':
+                $doc = \Elementor\Plugin::$instance->documents->get($id);
+                $tree = json_decode(get_post_meta($id, '_elementor_data', true), true);
+                $tree[0]['settings']['title'] = 'Saved by the open editor';
+                $tree[0]['settings']['link']['url'] = 'https://editor.example/explicit/';
+                wp_send_json_success((bool) $doc->save(['elements' => $tree]));
+            case 'stream-materialize-test':
+                $pending = get_post_meta($id, '_lse_pending_stream_links', true);
+                if (!$pending) { wp_send_json_success(false); }
+                if (!empty($input['expire'])) {
+                    update_post_meta($id, '_edit_lock', (time() - 1000) . ':' . get_current_user_id());
+                }
+                $args = [$pending['owner'], $pending['job'], $id];
+                wp_clear_scheduled_hook('lse_materialize_stream_links', $args);
+                do_action('lse_materialize_stream_links', ...$args);
+                wp_send_json_success(true);
+            case 'stream-target-status':
+                wp_update_post(['ID' => $id, 'post_status' => $input['status']]);
+                wp_send_json_success(true);
+            case 'stream-interrupt-reservation':
+                update_user_meta(get_current_user_id(), '_lse_test_interrupt_reservation', true);
+                wp_send_json_success(true);
+            case 'stream-interrupted-post':
+                wp_send_json_success((int) get_user_meta(get_current_user_id(), '_lse_test_interrupted_post', true));
             case 'background-cron':
                 $hook = $input['kind'] === 'scan' ? 'lse_scan_work' : 'lse_import_work';
+                if (!empty($input['interrupt_after_checkpoint'])) {
+                    $key = '_lse_background_import_' . $input['queue'];
+                    add_action('updated_option', static function ($name, $before, $after) use ($key) {
+                        if ($name === $key && ($after['phase'] ?? '') === 'running' && $after['position'] === 2) {
+                            $after['phase'] = 'cancelled';
+                            update_option($name, $after, false);
+                        }
+                    }, 10, 3);
+                }
                 $owner = get_current_user_id();
                 $args = [$owner, $input['queue']];
                 $due = wp_next_scheduled($hook, $args);

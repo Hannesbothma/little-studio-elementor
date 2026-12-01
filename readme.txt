@@ -3,7 +3,7 @@ Contributors: littlestudio
 Requires at least: 6.8
 Tested up to: 7.1.4
 Requires PHP: 8.0
-Stable tag: 0.12.33
+Stable tag: 0.12.34
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -182,6 +182,10 @@ The WordPress capture engine fetches public pages on request; no source scripts,
 PHP files, account data or application backends are installed by capture.
 
 == Changelog ==
+
+= 0.12.34 =
+* Open the pasted page while later links are still being captured. Resume the same import and preserve edits as confirmed links become available.
+* Complete background image sizes in bounded serial batches.
 
 = 0.12.33 =
 * Choose pages before responsive conversion. Open the first saved page in Elementor while the rest are being prepared.

@@ -7,6 +7,8 @@ final class LSE_Importer
     use LSE_Management;
     use LSE_Page_Save;
     use LSE_Background_Import;
+    use LSE_Streaming_Import;
+    use LSE_Stream_Links;
     use LSE_Theme_Parts;
     public static function resume_prepared($input)
     {
@@ -42,6 +44,12 @@ final class LSE_Importer
             throw new RuntimeException(
                 'This import is unavailable to your account.',
             );
+        }
+        if (isset($job['stream']) && !$job['stream']['sealed']) {
+            // Sealing and waking are committed together on the queue. Recover the
+            // cached job flag if PHP stopped before writing its final checkpoint.
+            $queue = get_option(self::background_key($id));
+            $job['stream']['sealed'] = !empty($queue['sealed']);
         }
         return $job;
     }
@@ -203,21 +211,8 @@ final class LSE_Importer
             LSE_Locks::release($lock);
         }
     }
-    private static function begin($input)
+    private static function validated_inventory($pages, $site)
     {
-        if (
-            !defined('ELEMENTOR_VERSION') ||
-            !class_exists('\Elementor\Plugin')
-        ) {
-            throw new RuntimeException('Activate Elementor before importing.');
-        }
-        if (
-            !isset($input['fingerprint']) ||
-            !preg_match('/^[a-f0-9]{64}$/', $input['fingerprint'])
-        ) {
-            throw new RuntimeException('The source file identity is invalid.');
-        }
-        $pages = $input['pages'] ?? null;
         if (!is_array($pages) || !count($pages)) {
             throw new RuntimeException(
                 'A website must contain at least one page.',
@@ -246,21 +241,11 @@ final class LSE_Importer
             $page['url_aliases'] = self::source_aliases($page);
             $pages[$index] = $seen[$key] = $page;
         }
-        $input['pages'] = $pages;
-        if (
-            !is_array($input['site'] ?? []) ||
-            !is_array($input['site']['navigation'] ?? [])
-        ) {
+        if (!is_array($site ?? []) || !is_array($site['navigation'] ?? [])) {
             throw new RuntimeException('Invalid site navigation.');
         }
-        LSE_Navigation::validate(
-            $input['site']['navigation'] ?? [],
-            array_keys($seen),
-        );
-        if (
-            !empty($input['site']['home_key']) &&
-            !isset($seen[$input['site']['home_key']])
-        ) {
+        LSE_Navigation::validate($site['navigation'] ?? [], array_keys($seen));
+        if (!empty($site['home_key']) && !isset($seen[$site['home_key']])) {
             throw new RuntimeException(
                 'The homepage does not exist in this import.',
             );
@@ -281,6 +266,27 @@ final class LSE_Importer
                 $parent = $seen[$parent]['parent_key'] ?? '';
             }
         }
+        return $pages;
+    }
+    private static function begin($input, $stream_id = null)
+    {
+        if (
+            !defined('ELEMENTOR_VERSION') ||
+            !class_exists('\Elementor\Plugin')
+        ) {
+            throw new RuntimeException('Activate Elementor before importing.');
+        }
+        if (
+            !isset($input['fingerprint']) ||
+            !preg_match('/^[a-f0-9]{64}$/', $input['fingerprint'])
+        ) {
+            throw new RuntimeException('The source file identity is invalid.');
+        }
+        $pages = self::validated_inventory(
+            $input['pages'] ?? null,
+            $input['site'] ?? [],
+        );
+        $input['pages'] = $pages;
         $audience = $input['newsletter_audience'] ?? '';
         if (
             !is_string($audience) ||
@@ -296,7 +302,7 @@ final class LSE_Importer
             return self::refresh($input);
         }
         $last = get_user_meta(get_current_user_id(), '_lse_last_job', true);
-        if ($last) {
+        if ($last && !$stream_id) {
             $previous = get_option(self::key($last));
             if (
                 is_array($previous) &&
@@ -312,7 +318,7 @@ final class LSE_Importer
             }
         }
         $capture = self::capture_report($input['capture'] ?? null);
-        $id = bin2hex(random_bytes(16));
+        $id = $stream_id ?? bin2hex(random_bytes(16));
         $layout = in_array(
             $input['layout'] ?? '',
             ['elementor_canvas', 'elementor_header_footer'],
@@ -347,47 +353,18 @@ final class LSE_Importer
             'site' => is_array($input['site'] ?? null) ? $input['site'] : [],
             'menu' => 0,
         ];
+        if ($stream_id) {
+            $job['stream'] = [
+                'capture_id' => $input['capture_id'],
+                'sealed' => false,
+                'cancelled' => false,
+            ];
+        }
         self::store($job);
         update_user_meta(get_current_user_id(), '_lse_last_job', $id);
         try {
             foreach ($pages as $page) {
-                $post = wp_insert_post(
-                    wp_slash([
-                        'post_type' => 'page',
-                        'post_status' => 'draft',
-                        'post_title' => self::text(
-                            $page['title'] ?? 'Untitled page',
-                        ),
-                        'post_name' => sanitize_title(
-                            $page['slug'] ?? $page['title'],
-                        ),
-                        'post_author' => get_current_user_id(),
-                        'comment_status' => 'closed',
-                        'page_template' => $layout,
-                    ]),
-                    true,
-                );
-                if (is_wp_error($post)) {
-                    throw new RuntimeException($post->get_error_message());
-                }
-                update_post_meta($post, '_lse_job', $id);
-                update_post_meta($post, '_lse_source_key', $page['key']);
-                $job['pages'][] = [
-                    'key' => $page['key'],
-                    'title' => html_entity_decode(
-                        get_the_title($post),
-                        ENT_QUOTES,
-                        'UTF-8',
-                    ),
-                    'id' => $post,
-                    'source_url' => self::clean_url($page['url'] ?? ''),
-                    'source_slug' => (string) ($page['slug'] ?? ''),
-                    'source_aliases' => $page['url_aliases'],
-                    'parent_key' => $page['parent_key'] ?? '',
-                    'done' => false,
-                    'initial_stamp' => self::stamp($post),
-                ];
-                self::store($job);
+                self::reserve_draft($job, $page);
             }
             $ids = array_column($job['pages'], 'id', 'key');
             foreach ($job['pages'] as &$page) {
@@ -405,15 +382,7 @@ final class LSE_Importer
                         );
                     }
                 }
-                $page['url'] = add_query_arg(
-                    'page_id',
-                    $page['id'],
-                    home_url('/'),
-                );
-                $page['edit_url'] = admin_url(
-                    'post.php?post=' . $page['id'] . '&action=elementor',
-                );
-                self::map_page($job['map'], $page);
+                unset($page['parent_pending']);
             }
             unset($page);
             foreach ($job['pages'] as &$page) {
@@ -421,9 +390,9 @@ final class LSE_Importer
             }
             unset($page);
             self::store($job);
-            return self::status(['job' => $id]);
+            return $stream_id ? null : self::status(['job' => $id]);
         } catch (Throwable $error) {
-            $job['state'] = 'interrupted';
+            $job['state'] = $stream_id ? 'importing' : 'interrupted';
             self::store($job);
             throw $error;
         }
@@ -2143,9 +2112,18 @@ final class LSE_Importer
                     );
                 }
             }
+            // Keep source page destinations until discovery and save outcomes are authoritative.
+            $render_job = $job;
+            if (isset($job['stream'])) {
+                $render_job['map'] = array_column(
+                    $job['assets'],
+                    'url',
+                    'source',
+                );
+            }
             $tree = self::tree(
                 $input['elements'] ?? [],
-                $job,
+                $render_job,
                 $count,
                 0,
                 $native,
@@ -2155,7 +2133,7 @@ final class LSE_Importer
             $page_settings = $native
                 ? LSE_Native::settings(
                     $input['page_settings'] ?? [],
-                    $job,
+                    $render_job,
                     'page_settings',
                     $input['skip_css'] ?? [],
                     $skipped,
@@ -2454,6 +2432,15 @@ final class LSE_Importer
                 $job['reports'][$page['key']]['layout_review'] = $layout_review;
             }
             self::invalidate_css($id);
+            if (isset($job['stream'])) {
+                $job['pages'][$index][
+                    'stream_link_count'
+                ] = self::record_stream_links(
+                    $id,
+                    $page,
+                    $input['elements'] ?? [],
+                );
+            }
             unset($job['pages'][$index]['skipped']);
             $job['pages'][$index]['done'] = true;
             $job['pages'][$index]['stamp'] = self::stamp($id);
@@ -2767,13 +2754,13 @@ final class LSE_Importer
         }
         return $parts;
     }
-    private static function stamp($id)
+    private static function stamp($id, $elementor_data = null)
     {
         $native = wp_json_encode([
             get_post_field('post_title', $id),
             get_post_field('post_content', $id),
             get_post_field('post_status', $id),
-            get_post_meta($id, '_elementor_data', true),
+            $elementor_data ?? get_post_meta($id, '_elementor_data', true),
             get_post_meta($id, '_elementor_page_settings', true),
             get_post_meta($id, '_lse_css', true),
             get_post_field('post_name', $id),
@@ -2792,7 +2779,35 @@ final class LSE_Importer
                 ($parts ? '|site-parts-v1|' . wp_json_encode($parts) : ''),
         );
     }
-    private static function count_saved_elements($tree, &$counts)
+    private static function saved_tree_audit($id, $raw)
+    {
+        if (!is_string($raw) || $raw === '') {
+            return null;
+        }
+        // A concurrent editor can change the tree between requests, including
+        // twice in one second. Only reuse counts for the exact saved data.
+        $digest = hash('sha256', $raw);
+        $cached = get_post_meta($id, '_lse_widget_audit_v1', true);
+        if (($cached['digest'] ?? '') === $digest) {
+            return $cached;
+        }
+        $tree = json_decode($raw, true);
+        if (!is_array($tree)) {
+            return null;
+        }
+        $audit = [
+            'digest' => $digest,
+            'counts' => ['elements' => 0, 'native_widgets' => 0, 'fallbacks' => 0],
+            'templates' => [],
+        ];
+        self::count_saved_elements($tree, $audit['counts'], $audit['templates']);
+        $audit['templates'] = array_keys($audit['templates']);
+        if (current_user_can('edit_post', $id)) {
+            update_post_meta($id, '_lse_widget_audit_v1', $audit);
+        }
+        return $audit;
+    }
+    private static function count_saved_elements($tree, &$counts, &$templates)
     {
         foreach ($tree as $node) {
             $counts['elements']++;
@@ -2803,7 +2818,10 @@ final class LSE_Importer
                     $counts['native_widgets']++;
                 }
             }
-            self::count_saved_elements($node['elements'] ?? [], $counts);
+            if (($node['widgetType'] ?? '') === 'lse-shared') {
+                $templates[(int) ($node['settings']['template_id'] ?? 0)] = true;
+            }
+            self::count_saved_elements($node['elements'] ?? [], $counts, $templates);
         }
     }
     private static function find_node($tree, $id)
@@ -2855,16 +2873,21 @@ final class LSE_Importer
     // running as that user must also yield to their open Elementor editor.
     private static function editor_is_active($id)
     {
+        return self::editor_lock_seconds($id) > 0;
+    }
+    private static function editor_lock_seconds($id)
+    {
         $lock = get_post_meta($id, '_edit_lock', true);
         if (!is_string($lock) || !$lock) {
-            return false;
+            return 0;
         }
         [$at, $user] = array_pad(explode(':', $lock, 2), 2, null);
         $user = $user ?? get_post_meta($id, '_edit_last', true);
-        return (int) $at >
-            time() - (int) apply_filters('wp_check_post_lock_window', 150) &&
-            $user &&
-            get_userdata((int) $user);
+        $until =
+            (int) $at + (int) apply_filters('wp_check_post_lock_window', 150);
+        return $user && $until > time() && get_userdata((int) $user)
+            ? $until - time()
+            : 0;
     }
     private static function share_one(&$job)
     {
@@ -2889,6 +2912,11 @@ final class LSE_Importer
                 $page = $job['pages'][$member['index']];
                 if (
                     self::editor_is_active($page['id']) ||
+                    !empty(
+                        $job['reports'][$page['key']]['stream_links'][
+                            'pending_native'
+                        ]
+                    ) ||
                     !hash_equals($page['stamp'] ?? '', self::stamp($page['id']))
                 ) {
                     $changed = true;
@@ -3132,6 +3160,11 @@ final class LSE_Importer
         $lock = self::lock($input['job'] ?? '');
         try {
             $job = self::load($lock['id']);
+            if (isset($job['stream']) && !$job['stream']['sealed']) {
+                throw new RuntimeException(
+                    'The website is still being discovered or was cancelled.',
+                );
+            }
             if ($job['state'] === 'ready') {
                 LSE_Media::release(array_column($job['assets'], 'id'));
                 return !empty($input['worker'])
@@ -3156,7 +3189,10 @@ final class LSE_Importer
                 $input['browser_timing'] ?? null,
             );
             self::store($job);
-            if (self::share_one($job)) {
+            if (
+                (isset($job['stream']) && self::reconcile_stream_page($job)) ||
+                self::share_one($job)
+            ) {
                 // Intermediate browser polls only need the job ID and state.
                 // Rebuilding all page fingerprints and media status here made
                 // every shared-section checkpoint expensive on large imports.
@@ -3234,6 +3270,7 @@ final class LSE_Importer
         foreach ($job['pages'] as &$page) {
             $post = get_post($page['id']);
             $page['post_status'] = $post ? $post->post_status : 'missing';
+            $audit = null;
             if ($job['state'] === 'ready' && $page['done']) {
                 $report = &$job['reports'][$page['key']];
                 $report['warnings'] = array_values(
@@ -3250,28 +3287,22 @@ final class LSE_Importer
                     $report['elements'],
                     $report['fallbacks'],
                 );
-                $tree = $post
-                    ? json_decode(
+                if ($post) {
+                    $audit = self::saved_tree_audit(
+                        $post->ID,
                         get_post_meta($post->ID, '_elementor_data', true),
-                        true,
-                    )
-                    : null;
-                if (is_array($tree)) {
-                    $counts = [
-                        'elements' => 0,
-                        'native_widgets' => 0,
-                        'fallbacks' => 0,
-                    ];
-                    self::count_saved_elements($tree, $counts);
-                    $report = $counts + $report;
-                    $report['native'] =
-                        $counts['elements'] - $counts['fallbacks'];
+                    );
                 }
-                unset($tree, $report);
+                if ($audit) {
+                    $counts = $audit['counts'];
+                    $report = $counts + $report;
+                    $report['native'] = $counts['elements'] - $counts['fallbacks'];
+                }
+                unset($report);
             }
             $native_stamp = $post ? self::stamp($post->ID) : '';
             $shared_stamps = $post
-                ? self::shared_stamps($post->ID, $shared_cache)
+                ? self::shared_stamps($post->ID, $shared_cache, $audit['templates'] ?? null)
                 : [];
             $page['template_links'] = [];
             foreach (array_keys($shared_stamps) as $id) {
@@ -3320,6 +3351,10 @@ final class LSE_Importer
             }
         }
         unset($page);
+        if (isset($job['stream'])) {
+            $queue = get_option(self::background_key($job['id']));
+            $job['staged_pages'] = array_values($queue['keys'] ?? []);
+        }
         $job['background'] = self::background_status($input);
         $job['media'] = LSE_Media::status(
             array_column($job['assets'], 'id'),

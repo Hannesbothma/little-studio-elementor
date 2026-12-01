@@ -266,15 +266,25 @@ try {
   assert(fontSaved.font);
   result.validTTF = true;
   const converted = await page.evaluate(
-    async ({ project, map }) => {
+    async ({ project, map, job }) => {
       const p = LSEConverter.validate(project);
+      // Validation extracts native icons into assets, just as in a file import.
+      for (const asset of p.assets) {
+        if (map[asset.url]) continue;
+        const saved = await LSEAdmin.request(
+          "asset",
+          { job, url: asset.url },
+          new File([asset.bytes], asset.name, { type: asset.type }),
+        );
+        map[asset.url] = saved.url;
+      }
       return LSEConverter.convert(p, p.pages[0], {
         preserveCSS: true,
         layout: "elementor_canvas",
         map,
       });
     },
-    { project, map: { [assetURL]: upload.url } },
+    { project, map: { [assetURL]: upload.url }, job: job.id },
   );
   const nodes = [];
   const walk = (tree) => {

@@ -85,3 +85,28 @@ assert.equal(embedded.assets[0].type, "image/svg+xml");
 assert.ok(embedded.pages[0].html.includes(embedded.assets[0].url));
 assert.ok(!embedded.pages[0].html.includes("data:image/svg+xml"));
 console.log("Embedded SVG packaging regression passed.");
+
+const shortURI = "data:image/png;base64,YWJj";
+const longURI = shortURI + "ZGVm";
+const unsupportedURI = "data:text/plain;base64,YWJj";
+const embeddedProject = context.LSEConverter.validate({
+  format: "little-studio-website",
+  version: 1,
+  site_id: "embedded-prefix",
+  site_css: "",
+  pages: [
+    { key: "one", title: "One", html: '<img src="' + shortURI + '">', css: "", js: "" },
+    {
+      key: "two", title: "Two", html: '<img src="' + longURI + '">',
+      css: 'a{background:url("' + shortURI + '")}',
+      js: JSON.stringify([longURI, unsupportedURI]),
+    },
+  ],
+});
+const [shortAsset, longAsset] = embeddedProject.assets;
+assert.equal(embeddedProject.assets.length, 2);
+assert.equal(shortAsset.data, shortURI);
+assert.equal(longAsset.data, longURI);
+assert.equal(embeddedProject.pages[1].html, '<img src="' + longAsset.url + '">');
+assert.equal(embeddedProject.pages[1].css, 'a{background:url("' + shortAsset.url + '")}');
+assert.equal(embeddedProject.pages[1].js, JSON.stringify([longAsset.url, unsupportedURI]));

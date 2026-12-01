@@ -343,6 +343,17 @@ export async function verifySavedPreviews({
     }
     output.externalAssets = [...externalAssets];
     output.failedLocalResources = [...failedLocal];
+    const stale = output.pages.flatMap((page) =>
+      page.linksToOriginalImportedPages.map(
+        (url) => page.source + " -> " + url,
+      ),
+    );
+    assert.deepEqual(
+      stale,
+      [],
+      "Saved preview still links to captured original pages: " +
+        stale.join(", "),
+    );
   } finally {
     await preview.close();
     await source.close();

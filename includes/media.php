@@ -56,10 +56,23 @@ final class LSE_Media
         }
         return [];
     }
-    private static function schedule($delay = 15)
+    private static function schedule($delay = 15, $advance = false)
     {
-        if (!wp_next_scheduled('lse_media_worker')) {
-            wp_schedule_single_event(time() + $delay, 'lse_media_worker');
+        $when = time() + $delay;
+        $next = wp_next_scheduled('lse_media_worker');
+        if ($next === false) {
+            wp_schedule_single_event($when, 'lse_media_worker');
+        } elseif (
+            $advance &&
+            $when < $next &&
+            wp_unschedule_event($next, 'lse_media_worker')
+        ) {
+            if (
+                !wp_schedule_single_event($when, 'lse_media_worker') &&
+                !wp_next_scheduled('lse_media_worker')
+            ) {
+                wp_schedule_single_event($next, 'lse_media_worker');
+            }
         }
     }
     private static function queue($id, $add)
@@ -217,6 +230,7 @@ final class LSE_Media
         $ids,
         $retry = false,
         $restore_skipped = false,
+        $schedule_followup = true,
     ) {
         try {
             $worker = LSE_Locks::acquire('_lse_media_worker_lock', 120);
@@ -260,6 +274,11 @@ final class LSE_Media
                             ($task['retry_after'] ?? 0) > time()))
                 ) {
                     continue;
+                }
+                if (!$schedule_followup) {
+                    // Arm a watchdog only for a runnable original. A queue made entirely
+                    // of terminal failures must become idle until someone retries it.
+                    self::schedule(60);
                 }
                 $task['error'] = null;
                 $task['can_skip'] = false;
@@ -314,8 +333,14 @@ final class LSE_Media
                     LSE_Import_Timing::now() -
                     $started;
                 update_post_meta($id, self::META, $task);
-                self::schedule(30);
-                return ['processed' => 1, 'busy' => false];
+                if ($schedule_followup && get_option(self::QUEUE, [])) {
+                    self::schedule(30);
+                }
+                return [
+                    'processed' => 1,
+                    'busy' => false,
+                    'completed' => empty($task['error']),
+                ];
             }
             return ['processed' => 0, 'busy' => false];
         } finally {
@@ -363,21 +388,38 @@ final class LSE_Media
     }
     public static function cron()
     {
-        $ids = array_values(get_option(self::QUEUE, []));
-        if (!$ids) {
-            return;
-        }
-        self::process($ids);
+        // Release the image worker lock between originals so a browser or a
+        // concurrent cron request can take over. Never start another expensive
+        // resize once the slice budget is exhausted or the last attempt stalled.
+        $deadline = microtime(true) + LSE_Importer::batch_seconds();
+        $processed = 0;
+        do {
+            $ids = array_values(get_option(self::QUEUE, []));
+            if (!$ids) {
+                return;
+            }
+            $result = self::process($ids, false, false, false);
+            $advanced = !empty($result['completed']);
+            ++$processed;
+        } while ($advanced && $processed < 3 && microtime(true) < $deadline);
+        $delay = null;
         foreach (get_option(self::QUEUE, []) as $id) {
             $task = get_post_meta($id, self::META, true);
             if (
-                is_array($task) &&
-                self::missing($id, $task) &&
-                (empty($task['error']) || ($task['attempts'] ?? 0) < 3)
+                !is_array($task) ||
+                !self::missing($id, $task) ||
+                (!empty($task['error']) && ($task['attempts'] ?? 0) >= 3)
             ) {
-                self::schedule(60);
+                continue;
+            }
+            $delay = 60;
+            if ($advanced && empty($task['error']) && !self::waiting($task)) {
+                $delay = 1;
                 break;
             }
+        }
+        if ($delay !== null) {
+            self::schedule($delay, $delay === 1);
         }
     }
 }
