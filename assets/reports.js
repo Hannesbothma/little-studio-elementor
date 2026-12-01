@@ -166,6 +166,64 @@
   function finalReady(job) {
     return job?.state === "ready" && !job.media?.pending;
   }
+  function timingLines(job) {
+    const t = job?.timing;
+    if (!t || !finalReady(job)) return [];
+    const captured = t.capture || {};
+    const seconds = (elapsed) =>
+      (Math.max(0, elapsed) / 1000).toFixed(2) + " s";
+    const printed = ["", "Import timings"];
+    const add = (label, value, format = seconds) => {
+      if (Number.isFinite(value)) printed.push(label + " · " + format(value));
+    };
+    const milestone = (label, at) => add(label, at - t.started_ms);
+    milestone("First editable draft", t.first_saved_ms);
+    const allSaved = job.pages?.every((page) => page.done);
+    milestone(
+      allSaved ? "All selected drafts saved" : "Last successful draft save",
+      t.last_saved_ms,
+    );
+    const ready = Math.max(
+      t.finalized_ms || 0,
+      t.report_ready_ms || 0,
+      job.media?.last_completed_ms || 0,
+    );
+    if (ready) milestone("Final report ready", ready);
+    add("Waiting for page selection", t.selection_ms);
+    add("Capture wall time", captured.finished_ms - captured.started_ms);
+    add("Capture worker active", captured.active_ms);
+    add("Source fetch", captured.fetch_ms);
+    add("Packaging", t.packaging_ms);
+    add("Responsive conversion", t.conversion_ms);
+    add("Media lookup requests", t.lookup_ms);
+    add("Media uploads", t.upload_ms);
+    add("Page staging requests", t.stage_ms);
+    add("WordPress page saves", t.save_ms);
+    add("Background save worker wait", t.worker_wait_ms);
+    add(
+      "Deferred WordPress image resizing",
+      job.media?.resize_ms ?? t.resize_ms,
+    );
+    const bytes = (value) => value.toLocaleString("en-US") + " bytes";
+    add("Source response bodies", captured.bytes, bytes);
+    add("Captured resources", captured.resources, String);
+    add("Capture retries", captured.retries, String);
+    add("Verified Media Library matches", t.reused_files, String);
+    add("Verified existing media", t.reused_bytes, bytes);
+    add("Submitted media file bodies", t.submitted_media_bytes, bytes);
+    add(
+      "Submitted import payloads including media",
+      t.submitted_payload_bytes,
+      bytes,
+    );
+    add("Browser import requests through last checkpoint", t.requests, String);
+    add("Browser request time including body parsing", t.request_ms);
+    add("Browser import retries", t.retries, String);
+    printed.push(
+      "Stages can overlap. The milestones show elapsed time from the start.",
+    );
+    return printed;
+  }
   function checkpoint(value) {
     const config = window.LSE_CONFIG;
     const key = "lse-progress:" + config.ajax + ":" + config.userId;
@@ -329,6 +387,7 @@
           " pages confirmed | " +
           (job?.assets?.length || 0) +
           " files confirmed",
+        ...timingLines(job),
         ...(skippedPages || skippedFiles.length
           ? [
               "Skipped " +

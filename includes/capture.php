@@ -151,6 +151,7 @@ final class LSE_Capture
     }
     public static function capture_start($input)
     {
+        $started_ms = (int) round(microtime(true) * 1000);
         if (!class_exists('DOMDocument')) {
             throw new RuntimeException(
                 'Website capture needs the PHP DOM extension. Use the Desktop capture option on this host.',
@@ -173,6 +174,14 @@ final class LSE_Capture
                 : null,
             'seq' => 0,
             'bytes' => 0,
+            'timing' => [
+                'started_ms' => $started_ms,
+                'active_ms' => 0,
+                'fetch_ms' => 0,
+                'bytes' => 0,
+                'resources' => 0,
+                'retries' => 0,
+            ],
             'warnings' => [],
             'truncated' => false,
         ];
@@ -515,8 +524,9 @@ final class LSE_Capture
             );
         }
     }
-    public static function capture_step($input)
+    public static function capture_step($input, $started = null, $fetch_ms = 0)
     {
+        $started ??= microtime(true);
         [$id, $job] = self::load($input);
         $lock = LSE_Locks::acquire(self::key($id) . '_lock', 90);
         try {
@@ -539,12 +549,38 @@ final class LSE_Capture
                 }
                 unset($job['queue'][array_key_first($job['queue'])]);
                 $job['bytes'] += $job['pending'];
-                unset($job['pending']);
+                if (isset($job['pending_retry'])) {
+                    $job['queue'][] = $job['pending_retry'];
+                }
+                foreach ($job['pending_timing'] ?? [] as $key => $value) {
+                    $job['timing'][$key] += $value;
+                }
+                unset(
+                    $job['pending'],
+                    $job['pending_retry'],
+                    $job['pending_timing'],
+                );
                 $job['seq'] = $seq;
             }
             if (!$job['queue']) {
+                if (
+                    isset($job['timing']) &&
+                    !isset($job['timing']['finished_ms'])
+                ) {
+                    $finished = microtime(true);
+                    $job['timing']['finished_ms'] = (int) round(
+                        $finished * 1000,
+                    );
+                    $job['timing']['active_ms'] = (int) round(
+                        $job['timing']['active_ms'] +
+                            max(0, $finished - $started) * 1000,
+                    );
+                    $job['timing']['fetch_ms'] = (int) round(
+                        $job['timing']['fetch_ms'] + $fetch_ms,
+                    );
+                }
                 set_transient(self::key($id), $job, HOUR_IN_SECONDS);
-                return [
+                $result = [
                     'done' => true,
                     'seq' => $job['seq'],
                     'warnings' => $job['warnings'],
@@ -553,11 +589,18 @@ final class LSE_Capture
                         $job['failed_resources'] ?? [],
                     ),
                 ];
+                if (isset($job['timing'])) {
+                    $result['timing'] = $job['timing'];
+                }
+                return $result;
             }
             $item = reset($job['queue']);
             $url = $item['url'];
             $record = null;
             $size = 0;
+            $response_bytes = 0;
+            $is_retry = !empty($item['attempt']);
+            unset($job['pending_retry']);
             $transient_failure = false;
             $code = 0;
             try {
@@ -583,7 +626,10 @@ final class LSE_Capture
                             $url;
                         break;
                     }
+                    $fetch_started = microtime(true);
                     $response = LSE_Fetch::get($url);
+                    $fetch_ms +=
+                        max(0, microtime(true) - $fetch_started) * 1000;
                     if (is_wp_error($response)) {
                         $transient_failure = true;
                         throw new RuntimeException(
@@ -591,6 +637,8 @@ final class LSE_Capture
                         );
                     }
                     $code = wp_remote_retrieve_response_code($response);
+                    $body = wp_remote_retrieve_body($response);
+                    $response_bytes += strlen($body);
                     if (!in_array($code, [301, 302, 303, 307, 308], true)) {
                         break;
                     }
@@ -624,7 +672,6 @@ final class LSE_Capture
                         );
                         throw new RuntimeException('HTTP ' . $code);
                     }
-                    $body = wp_remote_retrieve_body($response);
                     $size = strlen($body);
                     $header = wp_remote_retrieve_header(
                         $response,
@@ -696,7 +743,7 @@ final class LSE_Capture
                 $attempt = (int) ($item['attempt'] ?? 0);
                 if ($transient_failure && $attempt < 2) {
                     $item['attempt'] = $attempt + 1;
-                    $job['queue'][] = $item;
+                    $job['pending_retry'] = $item;
                     // Bounded backoff; the retry itself still revalidates every public URL/redirect.
                     usleep(100000 * 2 ** $attempt);
                 } else {
@@ -727,17 +774,32 @@ final class LSE_Capture
                 $size = 0;
             }
             $job['pending'] = $size;
+            // A lost reply repeats this sequence. Only the next acknowledgement
+            // commits its counters and optional retry to the job.
+            if (isset($job['timing'])) {
+                $job['pending_timing'] = [
+                    'active_ms' => max(0, microtime(true) - $started) * 1000,
+                    'fetch_ms' => $fetch_ms,
+                    'bytes' => $response_bytes,
+                    'resources' => $record !== null ? 1 : 0,
+                    'retries' => $is_retry ? 1 : 0,
+                ];
+            }
             set_transient(self::key($id), $job, HOUR_IN_SECONDS);
+            $remaining =
+                count($job['queue']) -
+                1 +
+                (isset($job['pending_retry']) ? 1 : 0);
             return [
                 'done' => false,
                 'seq' => $job['seq'] + 1,
                 'record' => $record,
-                'remaining' => count($job['queue']) - 1,
+                'remaining' => $remaining,
                 'message' =>
                     'Captured ' .
                     ($job['seq'] + 1) .
                     ' resources; ' .
-                    (count($job['queue']) - 1) .
+                    $remaining .
                     ' queued.',
             ];
         } finally {
@@ -818,6 +880,7 @@ final class LSE_Capture
                         'warnings',
                         'truncated',
                         'failed_resources',
+                        'timing',
                     ]
                     as $field
                 ) {
@@ -833,6 +896,7 @@ final class LSE_Capture
     }
     public static function capture_batch($input)
     {
+        $step_started = microtime(true);
         [$id] = self::load($input);
         $seq = $input['seq'] ?? -1;
         if (!is_int($seq) || $seq < 0) {
@@ -906,33 +970,44 @@ final class LSE_Capture
             $budget = LSE_Importer::batch_seconds();
             $waveRemaining = 0;
             for ($i = 0; $i < 32; ++$i) {
+                $fetch_ms = 0;
                 if ($waveRemaining <= 0) {
                     [, $fresh] = self::load(['capture' => $id]);
-                    $queue = array_values($fresh['queue']);
-                    if (
+                    $acknowledging =
                         isset($fresh['pending']) &&
-                        $result['seq'] === $fresh['seq'] + 1
-                    ) {
-                        array_shift($queue);
-                    }
-                    $waveRemaining = max(
-                        1,
-                        min(LSE_Fetch::concurrency(), count($queue)),
+                        $result['seq'] === $fresh['seq'] + 1;
+                    $width = min(32 - $i, LSE_Fetch::concurrency());
+                    $queue = array_slice(
+                        $fresh['queue'],
+                        $acknowledging ? 1 : 0,
+                        $width,
                     );
+                    if (
+                        $acknowledging &&
+                        isset($fresh['pending_retry']) &&
+                        count($queue) < $width
+                    ) {
+                        $queue[] = $fresh['pending_retry'];
+                    }
+                    $waveRemaining = max(1, count($queue));
+                    $fetch_started = microtime(true);
                     LSE_Fetch::prime(
-                        array_column(
-                            array_slice($queue, 0, LSE_Fetch::concurrency()),
-                            'url',
-                        ),
+                        array_column($queue, 'url'),
                         static function ($url) {
                             self::safe($url);
                         },
                     );
+                    $fetch_ms = max(0, microtime(true) - $fetch_started) * 1000;
                 }
-                $step = self::capture_step([
-                    'capture' => $id,
-                    'seq' => $result['seq'],
-                ]);
+                $step = self::capture_step(
+                    [
+                        'capture' => $id,
+                        'seq' => $result['seq'],
+                    ],
+                    $step_started,
+                    $fetch_ms,
+                );
+                $step_started = microtime(true);
                 --$waveRemaining;
                 $result['seq'] = $step['seq'];
                 $result['done'] = $step['done'];
@@ -947,6 +1022,9 @@ final class LSE_Capture
                     $result['truncated'] = $step['truncated'];
                     $result['failed_resources'] =
                         $step['failed_resources'] ?? [];
+                    if (isset($step['timing'])) {
+                        $result['timing'] = $step['timing'];
+                    }
                 }
                 if (
                     file_put_contents(

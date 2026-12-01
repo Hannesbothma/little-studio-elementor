@@ -116,6 +116,23 @@ try {
           LSEConverter.rewrite = rewrite;
         }
       })();
+      const captured = project.assets[0];
+      const bytesHash = [
+        ...new Uint8Array(
+          await crypto.subtle.digest("SHA-256", captured.bytes),
+        ),
+      ]
+        .map((byte) => byte.toString(16).padStart(2, "0"))
+        .join("");
+      const verifiedHash = LSECapture.getAssetHash(captured);
+      const copiedHash = LSECapture.getAssetHash({
+        ...captured,
+        hash: bytesHash,
+      });
+      const originalData = captured.data;
+      captured.data = "data:image/png;base64,AA==";
+      const changedHash = LSECapture.getAssetHash(captured);
+      captured.data = originalData;
       const source = project.pages[0];
       const draft = await LSEAdmin.request("start", {
         fingerprint: crypto.randomUUID().replaceAll("-", "").repeat(2),
@@ -164,6 +181,7 @@ try {
       );
       return {
         title: source.title,
+        hashes: { bytesHash, verifiedHash, copiedHash, changedHash },
         reusedMediaMap: maps.size === 1 && Object.isFrozen([...maps][0]),
         phases,
         distinctQueryKept: project.pages.some((page) => page.url === different),
@@ -209,6 +227,9 @@ try {
     { site, records, duplicate, different },
   );
   assert.equal(result.title, "Guest Lodge");
+  assert.equal(result.hashes.verifiedHash, result.hashes.bytesHash);
+  assert.equal(result.hashes.copiedHash, null);
+  assert.equal(result.hashes.changedHash, null);
   assert.equal(result.reusedMediaMap, true);
   assert.deepEqual(result.phases, [
     ...Array.from(

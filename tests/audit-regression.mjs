@@ -83,41 +83,83 @@ try {
   ]);
   result.quotedCSSURLs = true;
   const packageProbe = await page.evaluate(async () => {
-    const encode = (value) => btoa(value),
-      records = [
-        {
-          url: "https://source.example/",
-          requested: "https://source.example/",
-          kind: "page",
-          type: "text/html",
-          data: encode(
-            '<html><head><title>Deep CSS</title><style>@import "sheet0.css" layer(source) supports(display:grid) screen;</style></head><body><h1>Deep import</h1></body></html>',
-          ),
-        },
-      ];
+    const records = ["screen", "print"].map((media, index) => ({
+      url: "https://source.example/" + (index ? "second" : ""),
+      requested: "https://source.example/" + (index ? "second" : ""),
+      kind: "page",
+      type: "text/html",
+      data: btoa(
+        '<title>Deep CSS</title><link rel="stylesheet" href="/theme.css" media="' +
+          media +
+          '"><script src="/app.js"></script><h1>Deep import</h1>',
+      ),
+    }));
+    records.push(
+      {
+        url: "https://source.example/styles/theme.css",
+        requested: "https://source.example/theme.css",
+        kind: "asset",
+        type: "text/css",
+        data: btoa(
+          '@import "../sheet0.css" layer(source) supports(display:grid) screen;',
+        ),
+      },
+      {
+        url: "https://source.example/assets/app.js",
+        requested: "https://source.example/app.js",
+        kind: "asset",
+        type: "application/javascript",
+        data: btoa("window.catalogueLoaded=true;"),
+      },
+    );
     for (let i = 0; i < 24; i++)
       records.push({
         url: "https://source.example/sheet" + i + ".css",
         requested: "https://source.example/sheet" + i + ".css",
         kind: "asset",
         type: "text/css",
-        data: encode(
+        data: btoa(
           i === 23
             ? "h1{color:rgb(1,2,3)}"
             : '@import "sheet' + (i + 1) + '.css";',
         ),
       });
-    const packed = await LSECapture.packageWebsite(
-      "https://source.example/",
-      records,
-    );
-    return { css: packed.pages[0].css, warnings: packed.capture.warnings };
+    const replace = LSEConverter.replaceCSSReferences;
+    let rootTransforms = 0;
+    LSEConverter.replaceCSSReferences = (css, callback) => {
+      if (css.startsWith('@import "../sheet0.css"')) rootTransforms++;
+      return replace(css, callback);
+    };
+    try {
+      const packed = await LSECapture.packageWebsite(
+        "https://source.example/",
+        records,
+      );
+      return {
+        css: packed.pages[0].css,
+        secondCSS: packed.pages[1].css,
+        scripts: packed.pages.map((p) => p.js),
+        warnings: packed.capture.warnings,
+        rootTransforms,
+      };
+    } finally {
+      LSEConverter.replaceCSSReferences = replace;
+    }
   });
   assert.match(
     packageProbe.css,
     /@layer source\{@supports \(display:grid\)\{@media screen\{/,
   );
   assert.match(packageProbe.css, /rgb\(1,2,3\)/);
+  assert.equal(packageProbe.rootTransforms, 1);
+  assert.equal(
+    packageProbe.secondCSS,
+    packageProbe.css.replace("@media screen", "@media print"),
+  );
+  assert.deepEqual(packageProbe.scripts, [
+    "window.catalogueLoaded=true;",
+    "window.catalogueLoaded=true;",
+  ]);
   assert(
     !packageProbe.warnings.some((w) =>
       /flattened|stylesheet import needs/.test(w),

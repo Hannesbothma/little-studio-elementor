@@ -64,11 +64,25 @@ try {
       capture: scan.capture,
       seq: 0,
     });
-    return batch.done && batch.records;
+    return batch.done && batch;
   });
   assert.equal(
-    collected[0].url,
+    collected.records[0].url,
     "https://93.184.216.34/lse-capture/background/",
+  );
+  assert.equal(collected.timing.resources, collected.records.length);
+  assert.equal(collected.timing.retries, 0);
+  assert.equal(
+    collected.timing.bytes,
+    collected.records.reduce(
+      (sum, record) => sum + Buffer.from(record.data, "base64").length,
+      0,
+    ),
+  );
+  assert.deepEqual(
+    await request("capture_delivery", { capture: scan.capture, seq: 0 }),
+    collected,
+    "Replaying a background batch changed its counters or contents",
   );
   await tab.locator("[data-export-open]").first().click();
   await tab.locator("#lse-capture-resume").click();

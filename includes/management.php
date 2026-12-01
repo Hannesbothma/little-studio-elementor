@@ -1149,6 +1149,7 @@ trait LSE_Management
             $job['font_map'] = [];
             $job['fingerprint'] = $input['fingerprint'];
             $job['state'] = 'importing';
+            $job['timing'] = LSE_Import_Timing::start($input);
             $job['refreshing'] = true;
             $job['updated'] = time();
             $job['newsletter_audience'] = $input['newsletter_audience'] ?? '';

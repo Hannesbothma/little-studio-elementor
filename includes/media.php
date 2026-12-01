@@ -87,6 +87,7 @@ final class LSE_Media
         }
         update_post_meta($id, self::META, [
             'sizes' => $sizes,
+            'created_ms' => LSE_Import_Timing::now(),
             'job' => $job,
             'released' => !$job,
             'skipped' => [],
@@ -141,15 +142,30 @@ final class LSE_Media
             $task['skipped'] ?? [],
         );
     }
-    public static function status($ids)
+    public static function status($ids, $job = null)
     {
         $pending = [];
         $errors = [];
         $skipped = [];
+        $timing = isset($job['timing'])
+            ? ['resize_ms' => 0, 'last_completed_ms' => 0]
+            : [];
         foreach (self::prime_tasks($ids) as $id) {
             $task = get_post_meta($id, self::META, true);
             if (!is_array($task)) {
                 continue;
+            }
+            if ($timing) {
+                $timing['last_completed_ms'] = max(
+                    $timing['last_completed_ms'],
+                    $task['completed_ms'] ?? 0,
+                );
+                if (
+                    ($task['job'] ?? '') === $job['id'] &&
+                    ($task['created_ms'] ?? 0) >= $job['timing']['started_ms']
+                ) {
+                    $timing['resize_ms'] += $task['work_ms'] ?? 0;
+                }
             }
             foreach ($task['skipped'] ?? [] as $size => $reason) {
                 $skipped[] = [
@@ -190,7 +206,7 @@ final class LSE_Media
                 ];
             }
         }
-        return [
+        return $timing + [
             'pending' => count($pending),
             'items' => $pending,
             'errors' => $errors,
@@ -247,6 +263,7 @@ final class LSE_Media
                 }
                 $task['error'] = null;
                 $task['can_skip'] = false;
+                $started = LSE_Import_Timing::now();
                 try {
                     $file = get_attached_file($id);
                     if (!$file || !is_file($file)) {
@@ -280,6 +297,7 @@ final class LSE_Media
                     }
                     $task['attempts'] = 0;
                     $task['retry_after'] = 0;
+                    $task['completed_ms'] = LSE_Import_Timing::now();
                     self::queue($id, false);
                 } catch (Throwable $error) {
                     $task['error'] = LSE_Import_Error::clip(
@@ -291,6 +309,10 @@ final class LSE_Media
                         : ($task['attempts'] ?? 0) + 1;
                     $task['retry_after'] = time() + 60;
                 }
+                $task['work_ms'] =
+                    ($task['work_ms'] ?? 0) +
+                    LSE_Import_Timing::now() -
+                    $started;
                 update_post_meta($id, self::META, $task);
                 self::schedule(30);
                 return ['processed' => 1, 'busy' => false];
@@ -328,10 +350,11 @@ final class LSE_Media
                 $task['error'] = null;
                 $task['attempts'] = 0;
                 $task['retry_after'] = 0;
-                update_post_meta($id, self::META, $task);
                 if (!self::missing($id, $task)) {
+                    $task['completed_ms'] = LSE_Import_Timing::now();
                     self::queue($id, false);
                 }
+                update_post_meta($id, self::META, $task);
             }
         } finally {
             LSE_Locks::release($lock);

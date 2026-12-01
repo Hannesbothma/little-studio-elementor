@@ -13,6 +13,7 @@
       .map((n) => n.toString(16).padStart(2, "0"))
       .join("");
   const encoder = new TextEncoder();
+  const capturedAssetHashes = new WeakMap();
   const absolute = (value, base) => {
     if (!value || !value.trim()) return "";
     try {
@@ -287,6 +288,7 @@
         type,
         data,
       };
+      capturedAssetHashes.set(item, { data, hash: digest });
       assets.push(item);
       assetsByURL.set(packaged, item);
       nameAsset(item, url, hint);
@@ -386,6 +388,10 @@
         );
       });
     };
+    // Nested imports depend on their ancestry when a stylesheet has a cycle.
+    // Only share the completed top-level result for the same requested URL.
+    const stylesheets = new Map();
+    const scriptText = new WeakMap();
     const output = [],
       navigation = [];
     let home;
@@ -433,7 +439,9 @@
           const url = absolute(node.getAttribute("href"), base),
             sheet = resources.get(url);
           if (sheet?.type === "text/css") {
-            const content = await css(text(sheet), sheet.url, [url]);
+            if (!stylesheets.has(url))
+              stylesheets.set(url, await css(text(sheet), sheet.url, [url]));
+            const content = stylesheets.get(url);
             styles.push(
               node.media && node.media !== "all"
                 ? "@media " + node.media + "{" + content + "}"
@@ -473,8 +481,10 @@
           if (script.src) {
             const url = absolute(script.getAttribute("src"), base),
               code = resources.get(url);
-            if (code) scripts.push(text(code));
-            else notes.add("A script could not be packaged: " + url);
+            if (code) {
+              if (!scriptText.has(code)) scriptText.set(code, text(code));
+              scripts.push(scriptText.get(code));
+            } else notes.add("A script could not be packaged: " + url);
           } else scripts.push(script.textContent);
         } else if (kind === "module")
           notes.add(
@@ -666,7 +676,7 @@
         js: scripts.join("\n;\n"),
         seo: {
           title,
-          description: meta('meta[name="description"]').slice(0, 1000),
+          description: M.clipText(meta('meta[name="description"]'), 1000),
           canonical: absolute(
             doc.querySelector('link[rel="canonical"]')?.getAttribute("href") ||
               record.url,
@@ -679,8 +689,8 @@
             ? "noindex"
             : "default",
           social_title: meta('meta[property="og:title"]').slice(0, 300),
-          social_description: meta('meta[property="og:description"]').slice(
-            0,
+          social_description: M.clipText(
+            meta('meta[property="og:description"]'),
             1000,
           ),
           social_image: absolute(meta('meta[property="og:image"]'), base),
@@ -750,7 +760,7 @@
         page[field] = M.rewrite(page[field], packagedMedia);
     }
     onStage("Validating captured page data");
-    return M.validateAsync({
+    const project = await M.validateAsync({
       format: "little-studio-website",
       version: 1,
       site_id: "capture-" + (await hash(encoder.encode(source))).slice(0, 24),
@@ -771,6 +781,12 @@
         warnings: [...notes],
       },
     });
+    for (const asset of project.assets) {
+      const known = capturedAssetHashes.get(assetsByURL.get(asset.url));
+      if (known && known.data === asset.data)
+        capturedAssetHashes.set(asset, known);
+    }
+    return project;
   }
   async function websiteDownload(project) {
     const { pages, assets, ...metadata } = project;
@@ -985,8 +1001,14 @@
       return request;
     }).catch(() => {});
   }
-  function finalMetadata({ done, failed_resources, truncated, warnings }) {
-    return { done, failed_resources, truncated, warnings };
+  function finalMetadata({
+    done,
+    failed_resources,
+    truncated,
+    warnings,
+    timing,
+  }) {
+    return { done, failed_resources, truncated, warnings, timing };
   }
   async function discardScan(id) {
     if (scanState()?.capture === id) scanState(null);
@@ -1193,6 +1215,7 @@
             notes.push(
               "The capture reached a page, depth, or resource limit. Some linked content was not included.",
             );
+          const packagingStarted = performance.now();
           const raw = durable ? await savedRecords(session) : records;
           if (raw.length !== capturedCount)
             throw Error(
@@ -1215,6 +1238,8 @@
             !step.truncated &&
             !project.capture.failed_resources.length;
           if (cancelled) break;
+          const conversionStarted = performance.now();
+          const packagingMs = Math.round(conversionStarted - packagingStarted);
           const converted = await convertWebsite(
             project,
             (page, index, total) => {
@@ -1231,6 +1256,9 @@
             () => cancelled,
           );
           if (!converted || cancelled) break;
+          const conversionMs = Math.round(
+            performance.now() - conversionStarted,
+          );
           const filename =
             new URL(project.capture.source).hostname + ".elementor.json";
           dialog.close();
@@ -1239,6 +1267,11 @@
           scanSummary("Checking captured pages");
           await A.chooseProject(converted, filename, {
             showReview: !importAfterScan,
+            timing: {
+              capture: step.timing,
+              packaging_ms: packagingMs,
+              conversion_ms: conversionMs,
+            },
           });
           if (A.project === converted) {
             await cleanup();
@@ -1447,6 +1480,10 @@
   });
   window.LSECapture = {
     packageWebsite,
+    getAssetHash(asset) {
+      const known = capturedAssetHashes.get(asset);
+      return known && known.data === asset.data ? known.hash : null;
+    },
     hasCheckpoint(url) {
       return scanState()?.url === url;
     },

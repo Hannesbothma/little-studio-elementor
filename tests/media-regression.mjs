@@ -49,11 +49,46 @@ try {
         scripts: false,
         site: { home_key: "home", navigation: [] },
       });
+      const image = new File([blob, id], "queue.jpg", { type: "image/jpeg" });
       const asset = await LSEAdmin.request(
         "asset",
         { job: job.id, url: "https://source.example/queue.jpg" },
-        new File([blob, id], "queue.jpg", { type: "image/jpeg" }),
+        image,
       );
+      const alias = {
+        url: "https://source.example/alias.jpg",
+        hash: asset.hash,
+        type: image.type,
+        name: image.name,
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const match = await LSEAdmin.request("asset_lookup", {
+          job: job.id,
+          assets: [alias, alias],
+        });
+        if (
+          match.assets.length !== 2 ||
+          match.assets.some((a) => a.id !== asset.id)
+        )
+          throw Error("Repeated lookup did not reuse the same attachment");
+      }
+      const uploadedAlias = {
+        url: "https://source.example/uploaded-alias.jpg",
+      };
+      await LSEAdmin.request(
+        "assets",
+        { job: job.id, assets: [uploadedAlias, uploadedAlias] },
+        [image, image],
+      );
+      const checkpoint = await LSEAdmin.request("status", { job: job.id });
+      if (
+        checkpoint.assets.length !== 3 ||
+        checkpoint.timing.reused_files !== 2 ||
+        checkpoint.timing.reused_bytes !== image.size * 2
+      )
+        throw Error(
+          "Replayed media references changed the saved files or reuse totals",
+        );
       const held = await LSEAdmin.request("media_process", {
         job: job.id,
         attachment: asset.id,
@@ -170,6 +205,61 @@ try {
     "Resuming replaced completed image-size metadata",
   );
   assert(!(String(asset.id) in state.queue));
+  const schedule = await page.evaluate(async () => {
+    const fetch = window.fetch,
+      setTimeout = window.setTimeout;
+    const timers = [],
+      delays = [],
+      reportVisible = [];
+    const replies = [
+      { processed: 0, busy: true, pending: 2 },
+      { processed: 1, busy: false, pending: 1 },
+      { processed: 1, busy: false, pending: 1 },
+      { processed: 1, busy: false, pending: 0 },
+    ];
+    const media = (pending) => ({
+      pending,
+      items: [],
+      errors: [],
+      skipped: [],
+    });
+    try {
+      window.setTimeout = (run, delay) => {
+        timers.push({ run, delay });
+        return 0;
+      };
+      window.fetch = (url, options) => {
+        if (options?.body?.get?.("action") !== "lse_media_process")
+          return fetch(url, options);
+        const { processed, busy, pending } = replies.shift();
+        return Promise.resolve(
+          Response.json({
+            success: true,
+            data: { processed, busy, media: media(pending) },
+          }),
+        );
+      };
+      LSEAdmin.setJob({ state: "ready", media: media(2) });
+      while (replies.length) {
+        if (timers.length !== 1)
+          throw Error("Expected one scheduled media worker");
+        const { run, delay } = timers.shift();
+        delays.push(delay);
+        await run();
+        reportVisible.push(!document.querySelector("#lse-final-report").hidden);
+      }
+      return { delays, reportVisible, remaining: timers.length };
+    } finally {
+      LSEAdmin.setJob(null);
+      window.fetch = fetch;
+      window.setTimeout = setTimeout;
+    }
+  });
+  assert.deepEqual(schedule, {
+    delays: [1000, 1500, 0, 1500],
+    reportVisible: [false, false, false, true],
+    remaining: 0,
+  });
   console.log(
     JSON.stringify({
       imageQueue: true,

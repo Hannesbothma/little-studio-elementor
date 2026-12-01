@@ -72,6 +72,21 @@ final class LSE_Importer
     {
         return esc_url_raw((string) $url, ['http', 'https', 'mailto', 'tel']);
     }
+    private static function seo_text($field, $value)
+    {
+        if (in_array($field, ['canonical', 'social_image'], true)) {
+            return self::text($value, 2048);
+        }
+        // Human-readable limits count Unicode code points. Check bytes first to bound work.
+        if (
+            !is_string($value) ||
+            strlen($value) > 4000 ||
+            (strlen($value) > 1000 && !preg_match('/\A.{0,1000}\z/su', $value))
+        ) {
+            throw new RuntimeException('Invalid or oversized SEO text field.');
+        }
+        return sanitize_text_field($value);
+    }
     private static function source_aliases($page)
     {
         $aliases = $page['url_aliases'] ?? [];
@@ -315,6 +330,7 @@ final class LSE_Importer
             'title' => self::text($input['title'] ?? 'Imported website', 150),
             'state' => 'importing',
             'created' => time(),
+            'timing' => LSE_Import_Timing::start($input),
             'pages' => [],
             'assets' => [],
             'fonts' => [],
@@ -500,10 +516,11 @@ final class LSE_Importer
         $lock = self::lock($input['job'] ?? '');
         try {
             $job = self::load($lock['id']);
+            $positions = self::asset_positions($job);
             foreach ($items as $i => $item) {
                 $_FILES['file'] = $_FILES['file_' . $i];
                 try {
-                    $saved[] = self::save_asset($item, $job);
+                    $saved[] = self::save_asset($item, $job, $positions);
                 } catch (RuntimeException $error) {
                     return [
                         'assets' => $saved,
@@ -541,7 +558,8 @@ final class LSE_Importer
         try {
             $job = self::load($lock['id']);
             try {
-                return self::save_asset($input, $job);
+                $positions = self::asset_positions($job);
+                return self::save_asset($input, $job, $positions);
             } catch (RuntimeException $error) {
                 $failure = self::asset_failure($error, $input);
                 throw new LSE_Import_Error(
@@ -611,6 +629,7 @@ final class LSE_Importer
                 );
             }
             $hashes = [];
+            $svg_keys = [];
             foreach ($items as $item) {
                 if (
                     !is_array($item) ||
@@ -624,28 +643,39 @@ final class LSE_Importer
                     );
                 }
                 $hashes[] = $item['hash'];
+                if (($item['type'] ?? '') === 'image/svg+xml') {
+                    $svg_keys[] = '_lse_svg_source_' . $item['hash'];
+                }
             }
             if (!$hashes) {
                 return ['assets' => []];
+            }
+            $meta = [
+                'relation' => 'OR',
+                [
+                    'key' => '_lse_sha256',
+                    'value' => array_unique($hashes),
+                    'compare' => 'IN',
+                ],
+                [
+                    'key' => '_little_studio_import_sha256',
+                    'value' => array_unique($hashes),
+                    'compare' => 'IN',
+                ],
+            ];
+            if ($svg_keys) {
+                $meta[] = [
+                    'key' => array_unique($svg_keys),
+                    'compare_key' => 'IN',
+                    'compare' => 'EXISTS',
+                ];
             }
             $ids = get_posts([
                 'post_type' => 'attachment',
                 'post_status' => 'inherit',
                 'numberposts' => -1,
                 'fields' => 'ids',
-                'meta_query' => [
-                    'relation' => 'OR',
-                    [
-                        'key' => '_lse_sha256',
-                        'value' => array_unique($hashes),
-                        'compare' => 'IN',
-                    ],
-                    [
-                        'key' => '_little_studio_import_sha256',
-                        'value' => array_unique($hashes),
-                        'compare' => 'IN',
-                    ],
-                ],
+                'meta_query' => $meta,
             ]);
             update_meta_cache('post', $ids);
             $found = [];
@@ -660,12 +690,12 @@ final class LSE_Importer
                 $hash =
                     get_post_meta($id, '_lse_sha256', true) ?:
                     get_post_meta($id, '_little_studio_import_sha256', true);
-                if (isset($found[$hash])) {
+                $mime = get_post_mime_type($id);
+                if ($mime !== 'image/svg+xml' && isset($found[$hash])) {
                     continue;
                 }
                 $path =
                     wp_get_original_image_path($id) ?: get_attached_file($id);
-                $mime = get_post_mime_type($id);
                 $checked_type = $path ? wp_check_filetype($path, $types) : [];
                 if (
                     $path &&
@@ -727,24 +757,33 @@ final class LSE_Importer
                     $found[$hash] = [
                         'id' => $id,
                         'path' => $path,
-                        'type' => get_post_mime_type($id),
+                        'type' => $mime,
+                        'hash' => $hash,
                     ];
+                    if ($mime === 'image/svg+xml') {
+                        // A verified input can map to different bytes after WordPress sanitizes it.
+                        foreach (get_post_meta($id) as $key => $digests) {
+                            if (
+                                str_starts_with($key, '_lse_svg_source_') &&
+                                ($digests[0] ?? '') === $hash
+                            ) {
+                                $found[
+                                    substr($key, strlen('_lse_svg_source_'))
+                                ] = $found[$hash];
+                            }
+                        }
+                    }
                 }
             }
+            $positions = self::asset_positions($job);
             $saved = [];
             foreach ($items as $item) {
                 $existing = $found[$item['hash']] ?? null;
                 if (!$existing || $existing['type'] !== ($item['type'] ?? '')) {
                     continue;
                 }
-                $already = array_values(
-                    array_filter(
-                        $job['assets'],
-                        static fn($a) => $a['source'] === $item['url'],
-                    ),
-                );
-                if ($already) {
-                    $saved[] = $already[0];
+                if (isset($positions[$item['url']])) {
+                    $saved[] = $job['assets'][$positions[$item['url']]];
                     continue;
                 }
                 $font = str_starts_with($existing['type'], 'font/');
@@ -785,11 +824,12 @@ final class LSE_Importer
                     $job,
                     $existing['id'],
                     $file,
-                    $item['hash'],
+                    $existing['hash'],
                     $font,
                     true,
                     microtime(true),
                 );
+                $positions[$item['url']] = array_key_last($job['assets']);
             }
             return ['assets' => $saved];
         } finally {
@@ -821,7 +861,10 @@ final class LSE_Importer
             !empty($input['restore_skipped']),
         );
         return $work + [
-            'media' => LSE_Media::status(array_column($job['assets'], 'id')),
+            'media' => LSE_Media::status(
+                array_column($job['assets'], 'id'),
+                $job,
+            ),
         ];
     }
     public static function media_skip($input)
@@ -842,7 +885,10 @@ final class LSE_Importer
             $input['token'] ?? '',
         );
         return [
-            'media' => LSE_Media::status(array_column($job['assets'], 'id')),
+            'media' => LSE_Media::status(
+                array_column($job['assets'], 'id'),
+                $job,
+            ),
         ];
     }
     public static function import_diagnostics($input)
@@ -956,7 +1002,15 @@ final class LSE_Importer
             self::unlock($lock);
         }
     }
-    private static function save_asset($input, &$job)
+    private static function asset_positions($job)
+    {
+        $positions = [];
+        foreach ($job['assets'] as $index => $asset) {
+            $positions[$asset['source']] ??= $index;
+        }
+        return $positions;
+    }
+    private static function save_asset($input, &$job, &$positions)
     {
         $started = microtime(true);
         if ($job['state'] !== 'importing') {
@@ -966,10 +1020,8 @@ final class LSE_Importer
         if (!$source || strlen($source) > 2048) {
             throw new RuntimeException('Invalid source asset reference.');
         }
-        foreach ($job['assets'] as $saved) {
-            if ($saved['source'] === $source) {
-                return $saved;
-            }
+        if (isset($positions[$source])) {
+            return $job['assets'][$positions[$source]];
         }
         $file = $_FILES['file'] ?? null;
         if (
@@ -1080,6 +1132,7 @@ final class LSE_Importer
                 hash_equals($hash, hash_file('sha256', $path))
             ) {
                 $attachment = $existing->ID;
+                $file['size'] = filesize($path);
                 break;
             }
         }
@@ -1193,6 +1246,13 @@ final class LSE_Importer
         }
         if ($is_svg) {
             $root = $xml->documentElement;
+            if ($raw !== $clean_svg) {
+                update_post_meta(
+                    $attachment,
+                    '_lse_svg_source_' . hash('sha256', $raw),
+                    $hash,
+                );
+            }
             $view = preg_split(
                 '/[\s,]+/',
                 trim(
@@ -1230,7 +1290,7 @@ final class LSE_Importer
                 wp_update_attachment_metadata($attachment, $meta);
             }
         }
-        return self::register_asset(
+        $saved = self::register_asset(
             $input,
             $job,
             $attachment,
@@ -1240,6 +1300,8 @@ final class LSE_Importer
             $reused,
             $started,
         );
+        $positions[$source] = array_key_last($job['assets']);
+        return $saved;
     }
     private static function register_asset(
         $input,
@@ -1314,6 +1376,12 @@ final class LSE_Importer
                 )
             ) {
                 add_post_meta($attachment, '_lse_asset_job', $job['id']);
+            }
+            if ($reused && isset($job['timing'])) {
+                $job['timing']['reused_files'] =
+                    ($job['timing']['reused_files'] ?? 0) + 1;
+                $job['timing']['reused_bytes'] =
+                    ($job['timing']['reused_bytes'] ?? 0) + $saved['bytes'];
             }
             self::store($job);
             $saved['processing_ms'] = (int) round(
@@ -2009,6 +2077,7 @@ final class LSE_Importer
     }
     public static function page($input)
     {
+        $save_started = LSE_Import_Timing::now();
         $lock = self::lock($input['job'] ?? '');
         try {
             $job = self::load($lock['id']);
@@ -2166,12 +2235,7 @@ final class LSE_Importer
                 }
             }
             foreach ($input['seo'] ?? [] as $field => $value) {
-                self::text(
-                    $value,
-                    in_array($field, ['canonical', 'social_image'], true)
-                        ? 2048
-                        : 1000,
-                );
+                self::seo_text($field, $value);
             }
             foreach ($input['warnings'] ?? [] as $warning) {
                 self::text($warning, 1500);
@@ -2279,11 +2343,9 @@ final class LSE_Importer
                 ]
                 as $field
             ) {
-                $clean[$field] = self::text(
+                $clean[$field] = self::seo_text(
+                    $field,
                     (string) ($seo[$field] ?? ''),
-                    in_array($field, ['canonical', 'social_image'], true)
-                        ? 2048
-                        : 1000,
                 );
             }
             update_post_meta($id, '_lse_seo', wp_slash($clean));
@@ -2395,6 +2457,16 @@ final class LSE_Importer
             unset($job['pages'][$index]['skipped']);
             $job['pages'][$index]['done'] = true;
             $job['pages'][$index]['stamp'] = self::stamp($id);
+            if (isset($job['timing'])) {
+                $saved_at = LSE_Import_Timing::now();
+                $job['timing']['first_saved_ms'] ??= $saved_at;
+                $job['timing']['last_saved_ms'] = $saved_at;
+                $job['timing']['save_ms'] += $saved_at - $save_started;
+                LSE_Import_Timing::merge_browser(
+                    $job,
+                    $input['browser_timing'] ?? null,
+                );
+            }
             self::store($job);
             self::end_page_save($id);
             return self::page_result($job, $index, $input);
@@ -3062,6 +3134,10 @@ final class LSE_Importer
                 }
             }
             $job['state'] = 'finishing';
+            LSE_Import_Timing::merge_browser(
+                $job,
+                $input['browser_timing'] ?? null,
+            );
             self::store($job);
             if (self::share_one($job)) {
                 // Intermediate browser polls only need the job ID and state.
@@ -3076,6 +3152,9 @@ final class LSE_Importer
             });
             self::scope_site_parts($job);
             $job['state'] = 'ready';
+            if (isset($job['timing'])) {
+                $job['timing']['finalized_ms'] = LSE_Import_Timing::now();
+            }
             self::store($job);
             LSE_Media::release(array_column($job['assets'], 'id'));
             return !empty($input['worker'])
@@ -3225,7 +3304,17 @@ final class LSE_Importer
         }
         unset($page);
         $job['background'] = self::background_status($input);
-        $job['media'] = LSE_Media::status(array_column($job['assets'], 'id'));
+        $job['media'] = LSE_Media::status(
+            array_column($job['assets'], 'id'),
+            $job,
+        );
+        if (isset($job['timing'])) {
+            $job['timing'] = LSE_Import_Timing::summary(
+                $job['timing'],
+                $job['media'],
+                $job['background'],
+            );
+        }
         return $job;
     }
     public static function undo($input)

@@ -81,8 +81,26 @@ trait LSE_Background_Import
             if (!in_array($job['state'], ['importing', 'finishing'], true)) {
                 throw new RuntimeException('This import cannot be queued.');
             }
+            if (isset($input['browser_timing'])) {
+                $lock = self::lock($id);
+                try {
+                    $job = self::load($id);
+                    if (
+                        LSE_Import_Timing::merge_browser(
+                            $job,
+                            $input['browser_timing'],
+                        )
+                    ) {
+                        self::store($job);
+                    }
+                } finally {
+                    self::unlock($lock);
+                }
+            }
             $queue = [
                 'phase' => 'queued',
+                'wait_started_ms' => LSE_Import_Timing::now(),
+                'wait_ms' => 0,
                 'keys' => $keys,
                 'position' => 0,
                 'attempts' => 0,
@@ -117,7 +135,10 @@ trait LSE_Background_Import
         if (!is_array($queue)) {
             return ['phase' => ''];
         }
-        return [
+        $timing = isset($queue['wait_ms'])
+            ? ['wait_ms' => $queue['wait_ms']]
+            : [];
+        return $timing + [
             'phase' => $queue['phase'],
             'position' => $queue['position'],
             'total' => count($queue['keys']),
@@ -175,6 +196,7 @@ trait LSE_Background_Import
             $queue['attempts'] = 0;
             $queue['error'] = null;
             $queue['phase'] = 'queued';
+            $queue['wait_started_ms'] = LSE_Import_Timing::now();
             LSE_Spool::schedule('lse_import_work', [$job['owner'], $id]);
             update_option(self::background_key($id), $queue, false);
             return self::background_status($input);
@@ -224,6 +246,16 @@ trait LSE_Background_Import
                 }
                 $key = $queue['keys'][$queue['position']] ?? '';
                 try {
+                    if (isset($queue['wait_started_ms'])) {
+                        $queue['wait_ms'] =
+                            ($queue['wait_ms'] ?? 0) +
+                            max(
+                                0,
+                                LSE_Import_Timing::now() -
+                                    $queue['wait_started_ms'],
+                            );
+                        unset($queue['wait_started_ms']);
+                    }
                     if (++$queue['attempts'] > 3) {
                         throw new RuntimeException(
                             'The host stopped processing this step repeatedly.',
@@ -261,6 +293,9 @@ trait LSE_Background_Import
                         $key ? 'background_page' : 'background_finish',
                         ['key' => $key],
                     );
+                }
+                if ($queue['phase'] === 'running') {
+                    $queue['wait_started_ms'] = LSE_Import_Timing::now();
                 }
                 update_option(self::background_key($id), $queue, false);
                 wp_clear_scheduled_hook('lse_import_work', $args);

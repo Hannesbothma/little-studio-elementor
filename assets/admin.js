@@ -6,6 +6,8 @@
     app = $("#lse-app");
   if (!app) return;
   let operationId = crypto.randomUUID();
+  let selectionTiming = null,
+    browserTiming = null;
   let project = null,
     fingerprint = "",
     job = null,
@@ -181,6 +183,21 @@
     throw error;
   }
   async function request(action, payload, file) {
+    const timed =
+      browserTiming &&
+      job?.id &&
+      payload?.job === job.id &&
+      ["asset", "assets", "asset_lookup", "page", "stage_page"].includes(action)
+        ? browserTiming
+        : null;
+    if (
+      browserTiming &&
+      payload?.job === job?.id &&
+      payload?.job &&
+      ["page", "stage_page", "background_start", "finish"].includes(action)
+    ) {
+      payload = { ...payload, browser_timing: { ...browserTiming } };
+    }
     if (action === "prepare")
       payload = { converter_version: config.conversionVersion, ...payload };
     if (action === "stage_page") payload = { ...payload, stage_only: true };
@@ -318,7 +335,6 @@
       }
       details = {
         ...details,
-        durationMs: Math.round(performance.now() - requestStarted),
         httpStatus: res.status,
         endpoint:
           pageUpload && config.pageRest && !details.restFallback
@@ -339,7 +355,12 @@
       };
       return responseData(res, await res.text(), details);
     } catch (cause) {
-      if (cause.lseDetails) throw cause;
+      if (cause.lseDetails) {
+        cause.lseDetails.durationMs = Math.round(
+          performance.now() - requestStarted,
+        );
+        throw cause;
+      }
       const label = actionNames[action] || "WordPress request";
       let message = cause.message;
       if (cause.name === "AbortError")
@@ -358,6 +379,19 @@
       throw error;
     } finally {
       clearTimeout(timer);
+      if (timed) {
+        const elapsed = Math.round(performance.now() - requestStarted);
+        timed.request_ms += elapsed;
+        timed.requests++;
+        const transfers = details.restFallback ? 2 : 1;
+        timed.submitted_payload_bytes +=
+          transfers * (transferBytes + fileBytes);
+        if (action === "asset" || action === "assets") {
+          timed.upload_ms += elapsed;
+          timed.submitted_media_bytes += fileBytes;
+        } else if (action === "asset_lookup") timed.lookup_ms += elapsed;
+        else if (action === "stage_page") timed.stage_ms += elapsed;
+      }
     }
   }
   const journal = window.LSEReports.journal(config, (id, events) =>
@@ -450,7 +484,9 @@
   }
   async function recoverableRequest(action, payload, files, context) {
     const approved = [...(payload.skip_css || [])];
+    let attempt = 0;
     for (;;) {
+      if (attempt++ && browserTiming) browserTiming.retries++;
       try {
         return await request(
           action,
@@ -614,6 +650,7 @@
     if (busy || mediaRunning || !job || job.state !== "ready") return;
     const current = job,
       item = current.media?.items?.[0];
+    let nextDelay = 1500;
     mediaRunning = true;
     scheduleMedia();
     try {
@@ -624,6 +661,13 @@
         restore_skipped: retry && !current.media?.pending,
       });
       if (job !== current) return;
+      if (
+        response.processed &&
+        !response.busy &&
+        !response.media.errors?.length &&
+        response.media.pending < current.media.pending
+      )
+        nextDelay = 0;
       current.media = response.media;
       mediaPaused = false;
       const issue = response.media.errors?.[0];
@@ -644,7 +688,7 @@
       recordError(error, "Generating WordPress image sizes");
     } finally {
       mediaRunning = false;
-      scheduleMedia(1500);
+      scheduleMedia(nextDelay);
     }
   }
   $("#lse-media-details").addEventListener("click", () => {
@@ -776,7 +820,11 @@
     }
     return digest(sections.join(""));
   }
-  async function choose(file, prepared = null, { showReview = true } = {}) {
+  async function choose(
+    file,
+    prepared = null,
+    { showReview = true, timing = {} } = {},
+  ) {
     if (
       busy ||
       window.LSEManage?.busy ||
@@ -786,6 +834,8 @@
       return;
     setBusy(true);
     selectionStarted = true;
+    selectionTiming = { ...timing, opened: performance.now() };
+    browserTiming = null;
     operationId =
       new URLSearchParams(location.search).get("lse-render-task") ||
       crypto.randomUUID();
@@ -944,6 +994,7 @@
       step(1);
       refreshSelect();
       status("Website checked. Review the pages before continuing.");
+      if (showReview) selectionTiming.reviewOpened = performance.now();
       if (showReview) window.dispatchEvent(new Event("lse:file-selected"));
     } catch (e) {
       project = null;
@@ -1035,6 +1086,19 @@
     let resources = null,
       currentItem = null,
       localRecovery = false;
+    const selectedAt = performance.now();
+    browserTiming = {
+      id: crypto.randomUUID(),
+      requests: 0,
+      retries: 0,
+      submitted_media_bytes: 0,
+      submitted_payload_bytes: 0,
+      request_ms: 0,
+      stage_ms: 0,
+      lookup_ms: 0,
+      upload_ms: 0,
+      conversion_ms: 0,
+    };
     const progress = (n, message) => {
       window.LSEReports.checkpoint({
         phase: message,
@@ -1084,6 +1148,18 @@
             fingerprint: importIdentity,
           })
         : await request("prepare", {
+            timing: {
+              capture: selectionTiming?.capture,
+              packaging_ms: selectionTiming?.packaging_ms,
+              conversion_ms: selectionTiming?.conversion_ms,
+              elapsed_before_prepare_ms: Math.round(
+                performance.now() - (selectionTiming?.opened ?? selectedAt),
+              ),
+              selection_ms:
+                selectionTiming?.reviewOpened === undefined
+                  ? 0
+                  : Math.round(selectedAt - selectionTiming.reviewOpened),
+            },
             fingerprint: importIdentity,
             operation_id: operationId,
             site_id: source.site_id,
@@ -1218,7 +1294,9 @@
             url: asset.url,
             type: asset.type,
             name: uploadName(asset),
-            hash: await digest(asset.bytes),
+            hash:
+              window.LSECapture?.getAssetHash?.(asset) ||
+              (await digest(asset.bytes)),
             families: fontFamilies.get(asset.url) || [],
           });
         }
@@ -1397,23 +1475,32 @@
         pendingPages.unshift(...pendingPages.splice(homeIndex, 1));
       if (pendingPages.some((page) => !page.elementor))
         resources = M.resourceSession(source, job.map);
-      const prepare = (page) =>
-        M.convert(source, page, {
+      const prepare = (page) => {
+        const started = performance.now();
+        return M.convert(source, page, {
           map: job.map,
           layout: job.layout,
           preserveCSS,
           resources,
-        }).then(
-          (value) =>
-            value.emptyBody
-              ? {
-                  error: new Error(
-                    "The source contains no editable page body. Skip this page to continue the import.",
-                  ),
-                }
-              : { value },
-          (error) => ({ error }),
-        );
+        })
+          .then(
+            (value) =>
+              value.emptyBody
+                ? {
+                    error: new Error(
+                      "The source contains no editable page body. Skip this page to continue the import.",
+                    ),
+                  }
+                : { value },
+            (error) => ({ error }),
+          )
+          .finally(() => {
+            if (!page.elementor)
+              browserTiming.conversion_ms += Math.round(
+                performance.now() - started,
+              );
+          });
+      };
       let prepared = pendingPages.length ? prepare(pendingPages[0]) : null;
       for (let i = 0; i < pendingPages.length; i++) {
         const page = pendingPages[i];

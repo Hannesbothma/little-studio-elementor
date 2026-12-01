@@ -1,6 +1,12 @@
 (function (root) {
   "use strict";
   const string = (v, n = Infinity) => typeof v === "string" && v.length <= n;
+  const clipText = (value, limit) =>
+    value.length <= limit
+      ? value
+      : Array.from(value.slice(0, limit * 2))
+          .slice(0, limit)
+          .join("");
   const decodeCSS = (value) =>
     value.replace(/\\([0-9a-f]{1,6}\s?|[\s\S])/gi, (_, escaped) =>
       /^[0-9a-f]/i.test(escaped)
@@ -36,15 +42,20 @@
       }
       return decodeCSS(result.trim());
     }
+    // Skip declarations with no possible reference, stopping at strings and
+    // comments so their contents never become asset URLs.
+    const marker = /\/\*|["']|@import\b|url\s*\(/gi;
     while (i < css.length) {
-      if (css.startsWith("/*", i)) {
+      marker.lastIndex = i;
+      const match = marker.exec(css);
+      if (!match) break;
+      const start = (i = match.index);
+      if (match[0] === "/*") {
         const end = css.indexOf("*/", i + 2);
         i = end < 0 ? css.length : end + 2;
         continue;
       }
-      const start = i,
-        rest = css.slice(i);
-      if (/^@import\b/i.test(rest)) {
+      if (css[i] === "@") {
         i += 7;
         space();
         let url = "";
@@ -88,17 +99,16 @@
         });
         continue;
       }
-      const fn = rest.match(/^url\s*\(/i);
-      if (fn && (i === 0 || !/[\w-]/.test(css[i - 1]))) {
-        i += fn[0].length;
+      if (css[i] === '"' || css[i] === "'") {
+        value();
+        continue;
+      }
+      if (i === 0 || !/[\w-]/.test(css[i - 1])) {
+        i += match[0].length;
         const url = value();
         space();
         if (css[i] === ")") i++;
         tokens.push({ kind: "url", start, end: i, value: url });
-        continue;
-      }
-      if (css[i] === '"' || css[i] === "'") {
-        value();
         continue;
       }
       i++;
@@ -391,7 +401,9 @@
         for (const [k, v] of Object.entries(page.seo))
           if (
             typeof v !== "string" ||
-            v.length > (["canonical", "social_image"].includes(k) ? 2048 : 1000)
+            (["canonical", "social_image"].includes(k)
+              ? v.length > 2048
+              : clipText(v, 1000) !== v)
           )
             throw Error("Invalid SEO " + k);
       }
@@ -5820,6 +5832,7 @@
     return project;
   }
   root.LSEConverter = {
+    clipText,
     validate,
     validateAsync,
     fromHTML,

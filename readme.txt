@@ -3,7 +3,7 @@ Contributors: littlestudio
 Requires at least: 6.8
 Tested up to: 7.1.4
 Requires PHP: 8.0
-Stable tag: 0.12.31
+Stable tag: 0.12.32
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -182,6 +182,11 @@ The WordPress capture engine fetches public pages on request; no source scripts,
 PHP files, account data or application backends are installed by capture.
 
 == Changelog ==
+
+= 0.12.32 =
+* Measure first editable draft, saved drafts, and final report timing.
+* Reuse processed stylesheets, scripts and verified media work during import.
+* Continue image processing promptly after a successful resize and avoid redundant capture requests near batch limits.
 
 = 0.12.31 =
 * Count native and HTML widgets in the saved Elementor drafts.
