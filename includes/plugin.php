@@ -790,7 +790,7 @@ final class LSE_Plugin
                 <main class="lse-workspace">
                     <div id="lse-status" class="lse-notice" role="status" aria-live="polite">Choose a file or capture a website link to get started.</div>
                     <div class="lse-notice" id="lse-render-task" hidden><span role="status"></span> <button type="button" class="button" data-render-choice="skip" hidden>Skip item</button> <button type="button" class="button" data-render-choice="retry" hidden>Retry</button> <button type="button" class="button" data-render-copy hidden>Copy report</button></div>
-                    <div id="lse-background-task" class="lse-notice lse-actions" hidden><span id="lse-background-status" role="status"></span><button type="button" class="button" id="lse-background-view">View progress</button><a class="button" href="<?php echo esc_url(
+                    <div id="lse-background-task" class="lse-notice lse-actions" hidden><span id="lse-background-status" role="status"></span><a class="button" data-lse-early-draft target="_blank" rel="noopener" hidden>Open in Elementor</a><button type="button" class="button" id="lse-background-view">View progress</button><a class="button" href="<?php echo esc_url(
                         admin_url('index.php'),
                     ); ?>" target="_blank" rel="noopener">Keep working in WordPress</a></div>
                     <p id="lse-manage-message" class="lse-notice" role="status" aria-live="polite"></p>
@@ -825,7 +825,7 @@ final class LSE_Plugin
                             </div>
                         </div>
                         <div id="lse-saved-work" class="lse-actions" hidden>
-                            <span id="lse-saved-status" role="status"></span>
+                            <span id="lse-saved-status" role="status"></span><a class="button" id="lse-saved-draft" target="_blank" rel="noopener" hidden>Open in Elementor</a>
                             <button type="button" class="button" id="lse-resume-import" hidden>Resume import</button>
                             <button type="button" class="button" id="lse-worker-retry" hidden>Retry</button>
                             <button type="button" class="button" id="lse-worker-skip" hidden>Skip this page and continue</button>
@@ -879,7 +879,7 @@ final class LSE_Plugin
                     <label class="lse-check" id="lse-overwrite-option" hidden><input type="checkbox" id="lse-overwrite"> Allow replacing selected edited or published pages.</label>
                     <div class="lse-dialog-actions"><button type="button" class="button" id="lse-reset">Cancel</button><button type="button" class="button" id="lse-source-download">Download JSON</button><span id="lse-import-scope">New pages are saved as drafts.</span><button type="button" class="button" id="lse-import-background">Import in background</button><button type="button" class="button button-primary" id="lse-import">Import</button></div>
                 </div>
-                <div id="lse-progress" hidden><button type="button" class="button" data-lse-background hidden>Run in background</button><progress id="lse-meter" max="100" value="0"></progress><p id="lse-current" role="status"></p><div id="lse-error-item" class="lse-notice is-error" hidden><strong id="lse-error-item-title"></strong><p id="lse-error-item-location"></p><pre id="lse-error-item-snippet" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><p id="lse-error-item-effect"></p></div><div class="lse-actions"><button class="button" type="button" id="lse-retry" hidden>Retry</button><button class="button" type="button" id="lse-check" hidden>Check progress</button><button class="button" type="button" id="lse-error-details" hidden>Error details</button><button class="button" type="button" id="lse-skip-item" hidden>Skip this item and continue</button><button class="button" type="button" id="lse-pause-import" hidden>Pause import</button><button class="button lse-danger" type="button" id="lse-cancel" hidden>Remove import</button></div></div>
+                <div id="lse-progress" hidden><button type="button" class="button" data-lse-background hidden>Run in background</button><progress id="lse-meter" max="100" value="0"></progress><p id="lse-current" role="status"></p><a class="button" data-lse-early-draft target="_blank" rel="noopener" hidden>Open in Elementor</a><div id="lse-error-item" class="lse-notice is-error" hidden><strong id="lse-error-item-title"></strong><p id="lse-error-item-location"></p><pre id="lse-error-item-snippet" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><p id="lse-error-item-effect"></p></div><div class="lse-actions"><button class="button" type="button" id="lse-retry" hidden>Retry</button><button class="button" type="button" id="lse-check" hidden>Check progress</button><button class="button" type="button" id="lse-error-details" hidden>Error details</button><button class="button" type="button" id="lse-skip-item" hidden>Skip this item and continue</button><button class="button" type="button" id="lse-pause-import" hidden>Pause import</button><button class="button lse-danger" type="button" id="lse-cancel" hidden>Remove import</button></div></div>
             </div>
         </dialog>
         <dialog id="lse-capture-dialog" class="lse-dialog" aria-labelledby="lse-capture-title">

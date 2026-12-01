@@ -66,6 +66,14 @@
     }
     return repairs;
   }
+  // Offline mirrors sometimes encode the query delimiter into the filename.
+  // Use the suffix only for type detection; the original URL still identifies the bytes.
+  const extension = (url) =>
+    new URL(url).pathname
+      .replace(/%3f[^/]*$/i, "")
+      .split(".")
+      .pop()
+      .toLowerCase();
   const mediaType = (record, url) => {
     const aliases = {
       "image/jpg": "image/jpeg",
@@ -107,7 +115,7 @@
           wav: "audio/wav",
           pdf: "application/pdf",
           vtt: "text/vtt",
-        }[new URL(url).pathname.split(".").pop().toLowerCase()] || type;
+        }[extension(url)] || type;
     return /^(?:image\/(?:jpeg|png|gif|webp|avif|svg\+xml)|font\/(?:woff2?|ttf|otf)|video\/(?:mp4|webm)|audio\/(?:mpeg|wav|ogg)|application\/pdf|text\/vtt)$/.test(
       type,
     )
@@ -361,7 +369,10 @@
               .split(/,(?=\s*(?:url|local)\()/i)
               .filter((value) => {
                 const url = M.cssReferences(value)[0]?.value;
-                return !url || !/\.(?:eot|svg)(?:[?#]|$)/i.test(url);
+                const resolved = url && absolute(url, base);
+                return (
+                  !resolved || !["eot", "svg"].includes(extension(resolved))
+                );
               });
             return entries.length ? prop + entries.join(",") : "";
           },
@@ -803,33 +814,86 @@
     parts.push("]}");
     return new Blob(parts, { type: "application/json" });
   }
-  async function convertWebsite(project, onPage, onFailure, isCancelled) {
+  const convertedPages = new WeakMap();
+  async function convertCapturedPage(project, page, resources) {
+    const cached = convertedPages.get(page);
+    if (cached) return cached;
+    const {
+      elements,
+      css,
+      warnings,
+      layout_review,
+      regions,
+      structure,
+      source,
+      emptyBody,
+    } = await M.convert(project, page, {
+      layout: "elementor_canvas",
+      preserveCSS: true,
+      resources,
+    });
+    if (emptyBody) return { emptyBody, warnings };
+    const elementor = window.LSENative.validateTemplate({
+      version: "0.4",
+      type: "page",
+      title: page.title,
+      page_settings: { template: "elementor_canvas" },
+      content: elements,
+    });
+    window.LSENative.requireWidgets(elementor);
+    const converted = {
+      ...page,
+      js: source.js.trim(),
+      elementor,
+      conversion: {
+        version: 1,
+        css,
+        warnings,
+        layout_review,
+        regions,
+        structure,
+      },
+    };
+    if (page.css.length + css.length + page.js.length > 512 * 1024) {
+      // Keep the native controls available for review. Park the much larger
+      // source and rendered styles outside the JS heap until saving this page.
+      converted.capturePayload = new Blob(
+        [
+          JSON.stringify({
+            css: page.css,
+            js: converted.js,
+            convertedCSS: css,
+          }),
+        ],
+        { type: "application/json" },
+      );
+      converted.captureScripts = Boolean(converted.js);
+      converted.css = converted.js = converted.conversion.css = "";
+    }
+    convertedPages.set(page, converted);
+    return converted;
+  }
+  async function convertWebsite(
+    project,
+    parentKeys,
+    onPage,
+    onFailure,
+    isCancelled,
+  ) {
     const resources = M.resourceSession(project);
-    const large =
-      project.pages.reduce((n, p) => n + p.css.length + p.js.length, 0) >
-      32 * 1024 * 1024;
     const pages = [];
     try {
       for (const [index, page] of project.pages.entries()) {
         while (!isCancelled()) {
           onPage(page, index + 1, project.pages.length);
           try {
-            const {
-              elements,
-              css,
-              warnings,
-              layout_review,
-              regions,
-              structure,
-              source,
-              emptyBody,
-            } = await M.convert(project, page, {
-              layout: "elementor_canvas",
-              preserveCSS: true,
+            const converted = await convertCapturedPage(
+              project,
+              page,
               resources,
-            });
-            if (emptyBody) {
-              for (const warning of warnings)
+            );
+            if (converted.emptyBody) {
+              for (const warning of converted.warnings)
                 if (!project.capture.warnings.includes(warning))
                   project.capture.warnings.push(warning);
               project.capture.complete = false;
@@ -847,45 +911,10 @@
               );
               break;
             }
-            const elementor = window.LSENative.validateTemplate({
-              version: "0.4",
-              type: "page",
-              title: page.title,
-              page_settings: { template: "elementor_canvas" },
-              content: elements,
+            pages.push({
+              ...converted,
+              parent_key: parentKeys.get(page.key) || "",
             });
-            window.LSENative.requireWidgets(elementor);
-            const converted = {
-              ...page,
-              js: source.js.trim(),
-              elementor,
-              conversion: {
-                version: 1,
-                css,
-                warnings,
-                layout_review,
-                regions,
-                structure,
-              },
-            };
-            if (large) {
-              // Keep the native controls available for review. Park the much larger
-              // source and rendered styles outside the JS heap until saving this page.
-              converted.capturePayload = new Blob(
-                [
-                  JSON.stringify({
-                    css: page.css,
-                    js: converted.js,
-                    convertedCSS: css,
-                  }),
-                ],
-                { type: "application/json" },
-              );
-              converted.captureScripts = Boolean(converted.js);
-              converted.css = converted.js = converted.conversion.css = "";
-              page.css = page.js = "";
-            }
-            pages.push(converted);
             break;
           } catch (error) {
             if (isCancelled()) return null;
@@ -1238,42 +1267,19 @@
             !step.truncated &&
             !project.capture.failed_resources.length;
           if (cancelled) break;
-          const conversionStarted = performance.now();
-          const packagingMs = Math.round(conversionStarted - packagingStarted);
-          const converted = await convertWebsite(
-            project,
-            (page, index, total) => {
-              status.textContent =
-                "Converting page " +
-                index +
-                " of " +
-                total +
-                " · " +
-                page.title;
-              scanSummary(status.textContent);
-            },
-            decidePageFailure,
-            () => cancelled,
-          );
-          if (!converted || cancelled) break;
-          const conversionMs = Math.round(
-            performance.now() - conversionStarted,
-          );
           const filename =
             new URL(project.capture.source).hostname + ".elementor.json";
+          const packagingMs = Math.round(performance.now() - packagingStarted);
           dialog.close();
           $("#lse-reset").click();
           window.LSEManage?.scanCompleted();
           scanSummary("Checking captured pages");
-          await A.chooseProject(converted, filename, {
+          await A.chooseProject(project, filename, {
             showReview: !importAfterScan,
-            timing: {
-              capture: step.timing,
-              packaging_ms: packagingMs,
-              conversion_ms: conversionMs,
-            },
+            capturedWebsite: true,
+            timing: { capture: step.timing, packaging_ms: packagingMs },
           });
-          if (A.project === converted) {
+          if (A.project === project) {
             await cleanup();
             if (importAfterScan) {
               $("#lse-scripts").checked = false;
@@ -1470,8 +1476,55 @@
     .forEach((el) => el.addEventListener("click", open));
   if (new URLSearchParams(location.search).get("export") === "1") open();
   $("#lse-source-download").addEventListener("click", async () => {
-    if (!A.project) return;
-    const url = URL.createObjectURL(await websiteDownload(A.project)),
+    if (!A.project || A.busy || busy) return;
+    let project = A.project;
+    if (A.capturedWebsite) {
+      const selection = A.selectedProject();
+      if (!selection.pages.length) return;
+      const keys = new Set(selection.pages.map((page) => page.key));
+      // Use original page records so an explicit export can reuse the responsive
+      // conversion when these same pages are subsequently imported.
+      const pages = project.pages.filter((page) => keys.has(page.key));
+      const parents = new Map(
+        selection.pages.map((page) => [page.key, page.parent_key]),
+      );
+      busy = true;
+      cancelled = false;
+      buttons();
+      const heading = dialog.querySelector("h2");
+      const previousHeading = heading.textContent;
+      heading.textContent = "Preparing Elementor JSON";
+      $("#lse-capture-close").textContent = "Cancel export";
+      form.querySelector("[data-lse-background]").hidden = true;
+      dialog.showModal();
+      try {
+        project = await convertWebsite(
+          {
+            ...selection,
+            pages,
+            capture: structuredClone(selection.capture),
+          },
+          parents,
+          (page, index, total) => {
+            status.textContent =
+              "Converting " + index + " of " + total + " · " + page.title;
+          },
+          decidePageFailure,
+          () => cancelled,
+        );
+        if (!project || cancelled) return;
+      } catch (error) {
+        $("#lse-dialog-status").textContent = error.message;
+        $("#lse-dialog-status").hidden = false;
+        return;
+      } finally {
+        heading.textContent = previousHeading;
+        dialog.close();
+        busy = false;
+        buttons();
+      }
+    }
+    const url = URL.createObjectURL(await websiteDownload(project)),
       link = document.createElement("a");
     link.href = url;
     link.download = "website.website.json";
@@ -1480,6 +1533,7 @@
   });
   window.LSECapture = {
     packageWebsite,
+    convertCapturedPage,
     getAssetHash(asset) {
       const known = capturedAssetHashes.get(asset);
       return known && known.data === asset.data ? known.hash : null;

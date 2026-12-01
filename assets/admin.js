@@ -820,10 +820,15 @@
     }
     return digest(sections.join(""));
   }
+  let capturedWebsite = false;
   async function choose(
     file,
     prepared = null,
-    { showReview = true, timing = {} } = {},
+    {
+      showReview = true,
+      timing = {},
+      capturedWebsite: fromCapture = false,
+    } = {},
   ) {
     if (
       busy ||
@@ -834,6 +839,7 @@
       return;
     setBusy(true);
     selectionStarted = true;
+    capturedWebsite = fromCapture;
     selectionTiming = { ...timing, opened: performance.now() };
     browserTiming = null;
     operationId =
@@ -983,7 +989,8 @@
       const hasScripts = project.pages.some(
         (p) => p.captureScripts || p.js.trim() || /<script/i.test(p.html),
       );
-      const converted = project.pages.some((p) => p.conversion);
+      const converted =
+        capturedWebsite || project.pages.some((p) => p.conversion);
       $("#lse-scripts").checked = hasScripts && config.canScripts && !converted;
       $("#lse-scripts").closest("label").hidden = !hasScripts;
       $("#lse-css").closest("label").hidden = converted;
@@ -1005,6 +1012,15 @@
     } finally {
       setBusy(false);
       if (project) refreshSelect();
+    }
+  }
+  function showEarlyDraft(page) {
+    for (const link of document.querySelectorAll("[data-lse-early-draft]")) {
+      link.hidden = !page?.edit_url;
+      if (page?.edit_url) {
+        link.href = page.edit_url;
+        link.setAttribute("aria-label", "Open " + page.title + " in Elementor");
+      } else link.removeAttribute("href");
     }
   }
   function result(data) {
@@ -1053,7 +1069,8 @@
     const source = selected();
     if (!source.pages.length) return;
     const target = recovery?.target || window.LSEManage?.target;
-    const converted = source.pages.some((page) => page.conversion);
+    const converted =
+      capturedWebsite || source.pages.some((page) => page.conversion);
     const layout = converted ? "elementor_canvas" : $("#lse-layout").value;
     const preserveCSS = converted || $("#lse-css").checked;
     if (converted && target && target.layout !== layout) {
@@ -1070,6 +1087,7 @@
       !(await confirmReplacement(source.pages.length))
     )
       return;
+    showEarlyDraft(null);
     setBusy(true);
     $("#lse-progress").hidden = false;
     $("#lse-review").hidden = true;
@@ -1213,6 +1231,7 @@
         try {
           await window.LSERecovery.save(job.id, project, {
             id: job.id,
+            capturedWebsite,
             title: source.title,
             name: originalFile,
             fingerprint,
@@ -1271,197 +1290,205 @@
             .replace(/-+$/, "") || "website-media";
         return label + "." + extension;
       };
-      // Match existing Library files before sending their bytes over the network.
-      const knownURLs = new Set(job.assets.map((asset) => asset.source));
-      const skipped = new Set(Object.keys(job.skipped_assets || {}));
-      const checks = source.assets.filter(
-        (asset) => !knownURLs.has(asset.url) && !skipped.has(asset.url),
-      );
-      for (let offset = 0; offset < checks.length; offset += 128) {
-        progress(
-          4,
-          "Checking existing files " +
-            (offset + 1) +
-            "–" +
-            Math.min(offset + 128, checks.length) +
-            " of " +
-            checks.length +
-            "…",
+      const uploadAssets = async (
+        assetsToImport,
+        progressStart,
+        progressEnd,
+      ) => {
+        // Match existing Library files before sending their bytes over the network.
+        const knownURLs = new Set(job.assets.map((asset) => asset.source));
+        const skipped = new Set(Object.keys(job.skipped_assets || {}));
+        const checks = assetsToImport.filter(
+          (asset) => !knownURLs.has(asset.url) && !skipped.has(asset.url),
         );
-        const assets = [];
-        for (const asset of checks.slice(offset, offset + 128)) {
-          assets.push({
-            url: asset.url,
-            type: asset.type,
-            name: uploadName(asset),
-            hash:
-              window.LSECapture?.getAssetHash?.(asset) ||
-              (await digest(asset.bytes)),
-            families: fontFamilies.get(asset.url) || [],
-          });
-        }
-        const reused = await request("asset_lookup", { job: job.id, assets });
-        for (const saved of reused.assets) {
-          job.map[saved.source] = saved.url;
-          job.assets.push(saved);
-          knownURLs.add(saved.source);
-        }
-      }
-      const savedURLs = new Set(job.assets.map((asset) => asset.source));
-      const pendingAssets = source.assets.filter(
-        (asset) => !savedURLs.has(asset.url) && !skipped.has(asset.url),
-      );
-      let maxBatch = Math.max(1, config.mediaBatchSize || 4);
-      let uploaded = 0,
-        uploadBatchSize = maxBatch,
-        millisecondsPerAsset = 0;
-      const batchLimit = Math.max(
-        1,
-        Math.min(4 * 1048576, (config.maxPost || Infinity) - 16384),
-      );
-      const inputsByURL = new Map(
-        pendingAssets.map((asset) => [
-          asset.url,
-          {
-            url: asset.url,
-            families: fontFamilies.get(asset.url) || [],
-            alt: imageAlt.get(asset.url) || "",
-          },
-        ]),
-      );
-      const metadataBytes = new Map(
-        [...inputsByURL].map(([url, input]) => [
-          url,
-          new TextEncoder().encode(JSON.stringify(input)).length,
-        ]),
-      );
-      for (let i = 0; i < pendingAssets.length; ) {
-        const group = [];
-        let size = 0,
-          metadata = 128;
-        while (i < pendingAssets.length && group.length < uploadBatchSize) {
-          const asset = pendingAssets[i],
-            nextMetadata = metadata + metadataBytes.get(asset.url) + 1;
-          if (
-            group.length &&
-            (size + asset.byteLength > batchLimit ||
-              (config.maxPost &&
-                size + asset.byteLength + nextMetadata + 16384 >
-                  config.maxPost))
-          )
-            break;
-          group.push(asset);
-          size += asset.byteLength;
-          metadata = nextMetadata;
-          i++;
-          if (size > batchLimit) break;
-        }
-        progress(
-          5 + (35 * uploaded) / Math.max(1, pendingAssets.length),
-          "Importing files " +
-            (uploaded + 1) +
-            "–" +
-            (uploaded + group.length) +
-            " of " +
-            pendingAssets.length +
-            "…",
-        );
-        const inputs = group.map((asset) => inputsByURL.get(asset.url));
-        const files = group.map(
-          (asset) =>
-            new File([asset.bytes], uploadName(asset), { type: asset.type }),
-        );
-        let completed = 1,
-          savedAssets = [];
-        if (group.length === 1)
-          savedAssets = [
-            await recoverableRequest(
-              "asset",
-              { job: job.id, ...inputs[0] },
-              files[0],
-              { kind: "asset", name: group[0].name, url: group[0].url },
-            ),
-          ];
-        else {
-          const response = await recoverableRequest(
-            "assets",
-            { job: job.id, assets: inputs },
-            files,
-            {
-              kind: "media-batch",
-              name: group.map((asset) => asset.name).join(", "),
-            },
+        for (let offset = 0; offset < checks.length; offset += 128) {
+          progress(
+            progressStart,
+            "Checking existing files " +
+              (offset + 1) +
+              "–" +
+              Math.min(offset + 128, checks.length) +
+              " of " +
+              checks.length +
+              "…",
           );
-          if (response.individual) {
-            i -= group.length;
-            uploadBatchSize = maxBatch = 1;
-            continue;
+          const assets = [];
+          for (const asset of checks.slice(offset, offset + 128)) {
+            assets.push({
+              url: asset.url,
+              type: asset.type,
+              name: uploadName(asset),
+              hash:
+                window.LSECapture?.getAssetHash?.(asset) ||
+                (await digest(asset.bytes)),
+              families: fontFamilies.get(asset.url) || [],
+            });
           }
-          savedAssets = response.assets || [];
-          completed = response.assets?.length || 0;
-          if (response.failure) {
-            const failedIndex = savedAssets.length;
-            const batchError = Error(response.failure.message);
-            batchError.lseDetails = {
-              action: "assets",
-              error: response.failure.error,
-              item: { name: group[failedIndex].name },
-            };
-            recordError(
-              batchError,
-              "Batch reported a file failure; trying that file separately",
-            );
-            const saved = await recoverableRequest(
-              "asset",
-              { job: job.id, ...inputs[failedIndex] },
-              files[failedIndex],
+          const reused = await request("asset_lookup", { job: job.id, assets });
+          for (const saved of reused.assets) {
+            job.map[saved.source] = saved.url;
+            job.assets.push(saved);
+            knownURLs.add(saved.source);
+          }
+        }
+        const savedURLs = new Set(job.assets.map((asset) => asset.source));
+        const pendingAssets = assetsToImport.filter(
+          (asset) => !savedURLs.has(asset.url) && !skipped.has(asset.url),
+        );
+        let maxBatch = Math.max(1, config.mediaBatchSize || 4);
+        let uploaded = 0,
+          uploadBatchSize = maxBatch,
+          millisecondsPerAsset = 0;
+        const batchLimit = Math.max(
+          1,
+          Math.min(4 * 1048576, (config.maxPost || Infinity) - 16384),
+        );
+        const inputsByURL = new Map(
+          pendingAssets.map((asset) => [
+            asset.url,
+            {
+              url: asset.url,
+              families: fontFamilies.get(asset.url) || [],
+              alt: imageAlt.get(asset.url) || "",
+            },
+          ]),
+        );
+        const metadataBytes = new Map(
+          [...inputsByURL].map(([url, input]) => [
+            url,
+            new TextEncoder().encode(JSON.stringify(input)).length,
+          ]),
+        );
+        for (let i = 0; i < pendingAssets.length; ) {
+          const group = [];
+          let size = 0,
+            metadata = 128;
+          while (i < pendingAssets.length && group.length < uploadBatchSize) {
+            const asset = pendingAssets[i],
+              nextMetadata = metadata + metadataBytes.get(asset.url) + 1;
+            if (
+              group.length &&
+              (size + asset.byteLength > batchLimit ||
+                (config.maxPost &&
+                  size + asset.byteLength + nextMetadata + 16384 >
+                    config.maxPost))
+            )
+              break;
+            group.push(asset);
+            size += asset.byteLength;
+            metadata = nextMetadata;
+            i++;
+            if (size > batchLimit) break;
+          }
+          progress(
+            progressStart +
+              ((progressEnd - progressStart) * uploaded) /
+                Math.max(1, pendingAssets.length),
+            "Importing files " +
+              (uploaded + 1) +
+              "–" +
+              (uploaded + group.length) +
+              " of " +
+              pendingAssets.length +
+              "…",
+          );
+          const inputs = group.map((asset) => inputsByURL.get(asset.url));
+          const files = group.map(
+            (asset) =>
+              new File([asset.bytes], uploadName(asset), { type: asset.type }),
+          );
+          let completed = 1,
+            savedAssets = [];
+          if (group.length === 1)
+            savedAssets = [
+              await recoverableRequest(
+                "asset",
+                { job: job.id, ...inputs[0] },
+                files[0],
+                { kind: "asset", name: group[0].name, url: group[0].url },
+              ),
+            ];
+          else {
+            const response = await recoverableRequest(
+              "assets",
+              { job: job.id, assets: inputs },
+              files,
               {
-                kind: "asset",
-                name: group[failedIndex].name,
-                url: group[failedIndex].url,
+                kind: "media-batch",
+                name: group.map((asset) => asset.name).join(", "),
               },
             );
-            savedAssets.push(saved);
-            completed++;
+            if (response.individual) {
+              i -= group.length;
+              uploadBatchSize = maxBatch = 1;
+              continue;
+            }
+            savedAssets = response.assets || [];
+            completed = response.assets?.length || 0;
+            if (response.failure) {
+              const failedIndex = savedAssets.length;
+              const batchError = Error(response.failure.message);
+              batchError.lseDetails = {
+                action: "assets",
+                error: response.failure.error,
+                item: { name: group[failedIndex].name },
+              };
+              recordError(
+                batchError,
+                "Batch reported a file failure; trying that file separately",
+              );
+              const saved = await recoverableRequest(
+                "asset",
+                { job: job.id, ...inputs[failedIndex] },
+                files[failedIndex],
+                {
+                  kind: "asset",
+                  name: group[failedIndex].name,
+                  url: group[failedIndex].url,
+                },
+              );
+              savedAssets.push(saved);
+              completed++;
+            }
+            if (completed < 1 || completed > group.length)
+              throw Error(
+                "Media batch progress was not confirmed. Retry the saved import.",
+              );
           }
-          if (completed < 1 || completed > group.length)
-            throw Error(
-              "Media batch progress was not confirmed. Retry the saved import.",
-            );
-        }
-        savedAssets = savedAssets.filter(Boolean);
-        const timings = savedAssets
-          .map((asset) => asset.processing_ms)
-          .filter(Number.isFinite);
-        if (timings.length) {
-          const average =
-            timings.reduce((sum, ms) => sum + ms, 0) / timings.length;
-          millisecondsPerAsset = millisecondsPerAsset
-            ? 0.5 * millisecondsPerAsset + 0.5 * average
-            : average;
-          // A normal photo taking 500ms should allow a ~3s batch, not remain stuck at one.
-          uploadBatchSize = Math.max(
-            1,
-            Math.min(
-              maxBatch,
-              Math.floor(
-                (config.mediaBatchMilliseconds || 3000) /
-                  Math.max(1, millisecondsPerAsset),
+          savedAssets = savedAssets.filter(Boolean);
+          const timings = savedAssets
+            .map((asset) => asset.processing_ms)
+            .filter(Number.isFinite);
+          if (timings.length) {
+            const average =
+              timings.reduce((sum, ms) => sum + ms, 0) / timings.length;
+            millisecondsPerAsset = millisecondsPerAsset
+              ? 0.5 * millisecondsPerAsset + 0.5 * average
+              : average;
+            // A normal photo taking 500ms should allow a ~3s batch, not remain stuck at one.
+            uploadBatchSize = Math.max(
+              1,
+              Math.min(
+                maxBatch,
+                Math.floor(
+                  (config.mediaBatchMilliseconds || 3000) /
+                    Math.max(1, millisecondsPerAsset),
+                ),
               ),
-            ),
-          );
-        } else if (completed < group.length)
-          uploadBatchSize = Math.max(1, completed);
-        for (const saved of savedAssets) {
-          job.map[saved.source] = saved.url;
-          if (!savedURLs.has(saved.source)) {
-            job.assets.push(saved);
-            savedURLs.add(saved.source);
+            );
+          } else if (completed < group.length)
+            uploadBatchSize = Math.max(1, completed);
+          for (const saved of savedAssets) {
+            job.map[saved.source] = saved.url;
+            if (!savedURLs.has(saved.source)) {
+              job.assets.push(saved);
+              savedURLs.add(saved.source);
+            }
           }
+          i -= group.length - completed;
+          uploaded += completed;
         }
-        i -= group.length - completed;
-        uploaded += completed;
-      }
+      };
       const pendingPages = source.pages.filter(
         (page) =>
           (!background || !job.staged_pages?.includes(page.key)) &&
@@ -1473,20 +1500,35 @@
       );
       if (homeIndex > 0)
         pendingPages.unshift(...pendingPages.splice(homeIndex, 1));
-      if (pendingPages.some((page) => !page.elementor))
-        resources = M.resourceSession(source, job.map);
+      const sourcePages = new Map(
+        project.pages.map((page) => [page.key, page]),
+      );
+      if (capturedWebsite) resources = M.resourceSession(project);
+
       const prepare = (page) => {
         const started = performance.now();
-        return M.convert(source, page, {
-          map: job.map,
-          layout: job.layout,
-          preserveCSS,
-          resources,
-        })
+        const conversion = capturedWebsite
+          ? window.LSECapture.convertCapturedPage(
+              project,
+              sourcePages.get(page.key),
+              resources,
+            ).then((convertedPage) =>
+              convertedPage.emptyBody
+                ? convertedPage
+                : M.convertedPayload(convertedPage),
+            )
+          : M.convert(source, page, {
+              map: job.map,
+              layout: job.layout,
+              preserveCSS,
+              resources,
+            });
+        return conversion
           .then(
             (value) =>
               value.emptyBody
                 ? {
+                    skipEmptyCapture: capturedWebsite,
                     error: new Error(
                       "The source contains no editable page body. Skip this page to continue the import.",
                     ),
@@ -1501,75 +1543,123 @@
               );
           });
       };
-      let prepared = pendingPages.length ? prepare(pendingPages[0]) : null;
-      for (let i = 0; i < pendingPages.length; i++) {
-        const page = pendingPages[i];
-        currentItem = {
-          kind: "page",
-          key: page.key,
-          title: page.title,
-          url: page.url,
-        };
-        progress(
-          40 + (55 * i) / Math.max(1, pendingPages.length),
-          (background
-            ? "Preparing page for background import "
-            : page.conversion
-              ? "Saving Elementor page "
-              : "Converting and saving page ") +
-            (i + 1) +
-            " of " +
-            pendingPages.length +
-            ": " +
-            page.title,
-        );
-        let converted = await prepared;
-        while (converted.error) {
-          const choice = await decideFailure(
-            converted.error,
-            currentItem,
-            true,
+      const savePages = async (
+        pagesToSave,
+        stageOnly,
+        progressStart,
+        progressEnd,
+      ) => {
+        let prepared = pagesToSave.length ? prepare(pagesToSave[0]) : null;
+        for (let i = 0; i < pagesToSave.length; i++) {
+          const page = pagesToSave[i];
+          currentItem = {
+            kind: "page",
+            key: page.key,
+            title: page.title,
+            url: page.url,
+          };
+          progress(
+            progressStart +
+              ((progressEnd - progressStart) * i) /
+                Math.max(1, pagesToSave.length),
+            (stageOnly
+              ? "Preparing page for background import "
+              : page.conversion
+                ? "Saving Elementor page "
+                : "Converting and saving page ") +
+              (i + 1) +
+              " of " +
+              pagesToSave.length +
+              ": " +
+              page.title,
           );
-          if (choice === "skip") {
-            const decision = await skipPage(currentItem, converted.error);
-            const entry = job.pages.find((p) => p.key === page.key);
-            if (decision.saved) {
-              entry.done = true;
-              entry.stamp = decision.stamp;
-            } else entry.skipped = true;
-            break;
+          let converted = await prepared;
+          while (converted.error) {
+            const choice = converted.skipEmptyCapture
+              ? "skip"
+              : await decideFailure(converted.error, currentItem, true);
+            if (choice === "skip") {
+              const decision = await skipPage(currentItem, converted.error);
+              const entry = job.pages.find((p) => p.key === page.key);
+              if (decision.saved) {
+                entry.done = true;
+                entry.stamp = decision.stamp;
+              } else entry.skipped = true;
+              break;
+            }
+            converted = await prepare(page);
           }
-          converted = await prepare(page);
-        }
-        if (converted.error) {
+          if (converted.error) {
+            prepared =
+              i + 1 < pagesToSave.length ? prepare(pagesToSave[i + 1]) : null;
+            continue;
+          }
+          const payload = {
+            job: job.id,
+            key: page.key,
+            ...converted.value,
+            compact: true,
+          };
+          const saving = stageOnly
+            ? recoverableRequest("stage_page", payload, undefined, currentItem)
+            : recoverableRequest("page", payload, undefined, currentItem);
           prepared =
-            i + 1 < pendingPages.length ? prepare(pendingPages[i + 1]) : null;
-          continue;
+            i + 1 < pagesToSave.length ? prepare(pagesToSave[i + 1]) : null;
+          const saved = await saving;
+          if (saved.skipped && saved.key === page.key) {
+            job.pages.find((p) => p.key === page.key).skipped = true;
+            continue;
+          }
+          if (stageOnly && saved.staged && saved.key === page.key) continue;
+          if (!saved.saved || saved.key !== page.key)
+            throw Error(
+              "The page save was not confirmed. Check saved progress before retrying.",
+            );
+          const entry = job.pages.find((p) => p.key === page.key);
+          entry.done = true;
+          entry.stamp = saved.stamp;
         }
-        const payload = {
-          job: job.id,
-          key: page.key,
-          ...converted.value,
-          compact: true,
+      };
+      if (capturedWebsite) {
+        const requiredAssets = (pages) => {
+          const needed = new Set();
+          for (const page of pages) {
+            for (const index of resources.referencedAssets(
+              page.html,
+              page.css,
+              page.js,
+              source.site_css,
+              JSON.stringify(page.seo || {}),
+            ))
+              needed.add(source.assets[index]);
+          }
+          return source.assets.filter((asset) => needed.has(asset));
         };
-        const saving = background
-          ? recoverableRequest("stage_page", payload, undefined, currentItem)
-          : recoverableRequest("page", payload, undefined, currentItem);
-        prepared =
-          i + 1 < pendingPages.length ? prepare(pendingPages[i + 1]) : null;
-        const saved = await saving;
-        if (saved.skipped && saved.key === page.key) {
-          job.pages.find((p) => p.key === page.key).skipped = true;
-          continue;
+        const savedSeed = () =>
+          source.pages
+            .map((p) =>
+              job.pages.find(
+                (entry) => entry.key === p.key && entry.done && !entry.skipped,
+              ),
+            )
+            .find(Boolean);
+        let editable = savedSeed();
+        while (!editable && pendingPages.length) {
+          const seed = pendingPages.shift();
+          await uploadAssets(requiredAssets([seed]), 3, 18);
+          await savePages([seed], false, 18, 25);
+          editable = savedSeed();
         }
-        if (background && saved.staged && saved.key === page.key) continue;
-        if (!saved.saved || saved.key !== page.key)
-          throw Error(
-            "The page save was not confirmed. Check saved progress before retrying.",
-          );
-        const entry = job.pages.find((p) => p.key === page.key);
-        entry.done = true;
-        entry.stamp = saved.stamp;
+        if (editable) showEarlyDraft(editable);
+        if (pendingPages.length) {
+          await uploadAssets(requiredAssets(pendingPages), 25, 40);
+          await savePages(pendingPages, background, 40, 95);
+        }
+      } else {
+        await uploadAssets(source.assets, 4, 40);
+        if (pendingPages.some((page) => !page.elementor))
+          resources = M.resourceSession(source, job.map);
+        await savePages(pendingPages, background, 40, 95);
       }
       if (background) {
         await request("background_start", { job: job.id });
@@ -1805,7 +1895,10 @@
     const saved = await window.LSERecovery.load(id);
     if (!saved) throw Error("The saved source is unavailable in this browser.");
     const recovery = saved.options;
-    await choose({ name: recovery.name }, M.validate(saved.project));
+    await choose({ name: recovery.name }, M.validate(saved.project), {
+      capturedWebsite: recovery.capturedWebsite === true,
+      showReview: false,
+    });
     if (!project) return;
     fingerprint = recovery.fingerprint;
     $("#lse-name").value = recovery.title;
@@ -1823,6 +1916,10 @@
     copyReport,
     importReport: () => journal.report(job, project, originalFile),
     choose,
+    selectedProject: selected,
+    get capturedWebsite() {
+      return capturedWebsite;
+    },
     chooseProject(project, name, options) {
       return choose({ name }, project, options);
     },

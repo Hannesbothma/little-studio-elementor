@@ -2505,11 +2505,16 @@
         styleChars = 0;
       }
     };
-    async function prepare(pageSource, css) {
+    function referencedAssets(...texts) {
       const selected = new Set();
-      rewrite(pageSource, aliases, (index) => selected.add(Number(index)));
-      rewrite(css, aliases, (index) => selected.add(Number(index)));
-      for (const url of fonts) selected.add(Number(aliases[url]));
+      for (const text of texts)
+        rewrite(text, aliases, (index) => selected.add(Number(index)));
+      for (const url of fonts)
+        if (aliases[url] !== undefined) selected.add(Number(aliases[url]));
+      return selected;
+    }
+    async function prepare(pageSource, css) {
+      const selected = referencedAssets(pageSource, css);
       const previewMap = Object.create(null),
         originalAssets = new Map();
       const pause = browserTimeSlice();
@@ -2544,6 +2549,7 @@
     }
     return {
       prepare,
+      referencedAssets,
       destMap,
       styles,
       rememberStyle(key, value) {
@@ -2583,31 +2589,32 @@
       conversion: { ...record.conversion, css: convertedCSS },
     };
   }
+  async function convertedPayload(page) {
+    page = await readCapturePage(page);
+    const template = root.LSENative.validateTemplate(page.elementor);
+    root.LSENative.requireWidgets(template);
+    const { warnings, nodes, fallbacks } = inspect(page);
+    // The normal converted-page writer remaps bundled media and validates
+    // settings, styles and script permissions on the destination.
+    return {
+      elements: template.content,
+      css: page.conversion.css,
+      regions: page.conversion.regions,
+      warnings,
+      layout_review: page.conversion.layout_review,
+      fallbacks,
+      source: {
+        html: page.html,
+        css: page.css,
+        js: page.js,
+        structure: page.conversion.structure || [],
+      },
+      seo: page.seo || {},
+      counts: { native: nodes - fallbacks, fallbacks },
+    };
+  }
   async function convert(project, page, options = {}) {
-    if (page.conversion) {
-      page = await readCapturePage(page);
-      const template = root.LSENative.validateTemplate(page.elementor);
-      root.LSENative.requireWidgets(template);
-      const { warnings, nodes, fallbacks } = inspect(page);
-      // The normal converted-page writer remaps bundled media and validates
-      // settings, styles and script permissions on the destination.
-      return {
-        elements: template.content,
-        css: page.conversion.css,
-        regions: page.conversion.regions,
-        warnings,
-        layout_review: page.conversion.layout_review,
-        fallbacks,
-        source: {
-          html: page.html,
-          css: page.css,
-          js: page.js,
-          structure: page.conversion.structure || [],
-        },
-        seo: page.seo || {},
-        counts: { native: nodes - fallbacks, fallbacks },
-      };
-    }
+    if (page.conversion) return convertedPayload(page);
     if (page.elementor) return root.LSENative.convert(page, options.map || {});
     const resources =
       options.resources || resourceSession(project, options.map);
@@ -5844,6 +5851,7 @@
     resolveLinks,
     prepareSource,
     readCapturePage,
+    convertedPayload,
     headerMenu,
     iconSources,
     cssReferences,

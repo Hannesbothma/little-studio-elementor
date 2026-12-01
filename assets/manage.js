@@ -131,6 +131,8 @@
     backgroundTask.hidden = !backgroundDialog;
     if (!backgroundDialog) return;
     const capture = backgroundDialog === captureDialog;
+    const seed = backgroundTask.querySelector("[data-lse-early-draft]");
+    seed.hidden = capture || !seed.hasAttribute("href");
     const review = !capture && !$("#lse-review").hidden;
     $("#lse-background-status").textContent = (
       capture ? $("#lse-capture-status") : $("#lse-dialog-status")
@@ -526,6 +528,18 @@
     const checkpoint = current;
     const worker = checkpoint?.background;
     const panel = $("#lse-saved-work");
+    const savedDraft = $("#lse-saved-draft");
+    const editable = checkpoint?.pages?.find(
+      (page) => page.done && !page.skipped && page.edit_url,
+    );
+    savedDraft.hidden = !editable;
+    if (editable) {
+      savedDraft.href = editable.edit_url;
+      savedDraft.setAttribute(
+        "aria-label",
+        "Open " + editable.title + " in Elementor",
+      );
+    } else savedDraft.removeAttribute("href");
     panel.hidden = true;
     $("#lse-resume-import").hidden = true;
     $("#lse-worker-retry").hidden = true;

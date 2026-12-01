@@ -92,16 +92,44 @@ try {
   assert.deepEqual(paths, ["/", "/rooms/"]);
 
   await tab.waitForFunction(() => !LSECapture.busy);
+  await tab.evaluate(() => {
+    window.converted = [];
+    const convert = LSEConverter.convert;
+    LSEConverter.convert = (...args) => {
+      window.converted.push(args[1].key);
+      return convert(...args);
+    };
+  });
   const download = tab.waitForEvent("download");
   await tab.locator("#lse-source-download").click();
   const file = await (await download).createReadStream();
   const chunks = [];
   for await (const chunk of file) chunks.push(chunk);
+  const exported = JSON.parse(Buffer.concat(chunks));
   assert.deepEqual(
-    JSON.parse(Buffer.concat(chunks)).pages.map(
-      (page) => new URL(page.url).pathname,
-    ),
+    exported.pages.map((page) => new URL(page.url).pathname),
     paths,
+  );
+  assert(
+    exported.pages.every(
+      (page) => page.elementor.content.length && page.conversion.version === 1,
+    ),
+  );
+  await tab.getByRole("checkbox", { name: "Import Home" }).uncheck();
+  await tab.locator("#lse-import").click();
+  await tab.waitForFunction(
+    () => !LSEAdmin.busy && LSEAdmin.job?.state === "ready",
+  );
+  assert.deepEqual(
+    await tab.evaluate(() =>
+      LSEAdmin.job.pages.filter((p) => p.done).map((p) => p.title),
+    ),
+    ["Rooms"],
+  );
+  assert.deepEqual(
+    await tab.evaluate(() => window.converted),
+    exported.pages.map((page) => page.key),
+    "Explicit export and import converted the same page twice",
   );
   console.log(
     "Verified a closed scan tab leaves a redacted checkpoint, keeps the final report hidden, and resumes to a complete, exportable project.",

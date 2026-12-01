@@ -2851,6 +2851,21 @@ final class LSE_Importer
         }
         return false;
     }
+    // WordPress ignores the current user's lock for interactive editing. An import worker
+    // running as that user must also yield to their open Elementor editor.
+    private static function editor_is_active($id)
+    {
+        $lock = get_post_meta($id, '_edit_lock', true);
+        if (!is_string($lock) || !$lock) {
+            return false;
+        }
+        [$at, $user] = array_pad(explode(':', $lock, 2), 2, null);
+        $user = $user ?? get_post_meta($id, '_edit_last', true);
+        return (int) $at >
+            time() - (int) apply_filters('wp_check_post_lock_window', 150) &&
+            $user &&
+            get_userdata((int) $user);
+    }
     private static function share_one(&$job)
     {
         $groups = [];
@@ -2873,6 +2888,7 @@ final class LSE_Importer
             foreach ($group as $member) {
                 $page = $job['pages'][$member['index']];
                 if (
+                    self::editor_is_active($page['id']) ||
                     !hash_equals($page['stamp'] ?? '', self::stamp($page['id']))
                 ) {
                     $changed = true;
@@ -2884,7 +2900,7 @@ final class LSE_Importer
                     $job['reports'][$job['pages'][$member['index']]['key']][
                         'warnings'
                     ][] =
-                        'A page changed during import; this shared section remains local to protect your edits.';
+                        'A page is open in the editor or changed during import. Its shared section remains local to protect your edits.';
                 }
                 $job['shared_done'][$hash] = true;
                 self::store($job);
@@ -2904,6 +2920,7 @@ final class LSE_Importer
                     $existing['stamp'] ?? '',
                     self::stamp($existing['id']),
                 ) ||
+                    self::editor_is_active($existing['id']) ||
                     !current_user_can('edit_post', $existing['id']) ||
                     get_post_status($existing['id']) === 'trash')
             ) {

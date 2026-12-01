@@ -96,8 +96,10 @@ try {
   const importAuth = await token();
   await tab.close();
 
-  assert(await tick(importAuth, "import", id));
-  assert(await tick(importAuth, "import", id));
+  // A one-page capture already saved its editable seed before handoff.
+  // Run only the remaining scheduled import work.
+  for (let step = 0; step < 5; step++)
+    if (!(await tick(importAuth, "import", id))) break;
   tab = await context.newPage();
   await tab.goto(screen);
   const imported = await wait(async () => {
