@@ -1,3 +1,8 @@
+## LS Elementor 0.12.36
+
+- Read SVG dimensions or a usable viewBox during initial media registration. On single-worker hosts, Elementor can import these images without waiting on a request to its own site.
+- Includes the v0.12.35 save, restore, cleanup, link, media and final report fixes.
+
 ## LS Elementor 0.12.35
 
 - Verify saved page data, preserve refresh backups until a restore succeeds, and retry cleanup after a database error.

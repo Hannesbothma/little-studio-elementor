@@ -162,6 +162,7 @@ try {
     "import-timings",
     "stream-capture",
     "staged-media",
+    "svg-upload-metadata",
     "capture-races",
     "background-work",
     ...(proZip ? ["theme-builder-work"] : []),

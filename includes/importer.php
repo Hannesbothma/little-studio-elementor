@@ -1160,6 +1160,7 @@ final class LSE_Importer
             }
             $file['size'] = strlen($clean_svg);
             $types = ['svg' => 'image/svg+xml'];
+            $svg_dimensions = self::svg_dimensions($xml->documentElement);
         } else {
             $checked = wp_check_filetype_and_ext(
                 $file['tmp_name'],
@@ -1266,6 +1267,27 @@ final class LSE_Importer
                     3,
                 );
             }
+            if ($is_svg && $svg_dimensions) {
+                // Capture the destination for this one temporary file, including WordPress
+                // filename changes. Nested uploads from other plugins are left alone.
+                $svg_path = null;
+                $track_svg = static function ($moved, $upload, $destination) use ($file, &$svg_path) {
+                    if ($upload['tmp_name'] === $file['tmp_name']) {
+                        $svg_path = wp_normalize_path($destination);
+                    }
+                    return $moved;
+                };
+                $prime_dimensions = static function ($metadata, $id) use (&$svg_path, $svg_dimensions) {
+                    $path = get_attached_file($id, true);
+                    if (!$svg_path || !$path || wp_normalize_path($path) !== $svg_path) {
+                        return $metadata;
+                    }
+                    return self::svg_metadata($metadata, $id, $svg_dimensions);
+                };
+                add_filter('pre_move_uploaded_file', $track_svg, 10, 3);
+                // Elementor at priority 10 may otherwise fetch the new attachment's URL.
+                add_filter('wp_update_attachment_metadata', $prime_dimensions, 5, 2);
+            }
             // Elementor and site plugins use the upload prefilter to check file contents.
             // For this local copy apply their rules during the core sideload validation.
             $upload_filter = static function ($candidate) {
@@ -1280,6 +1302,10 @@ final class LSE_Importer
                     ? media_handle_upload('file', 0, $post, ['test_form' => false, 'mimes' => $types])
                     : media_handle_sideload($file, 0, null, $post);
             } finally {
+                if (isset($track_svg)) {
+                    remove_filter('pre_move_uploaded_file', $track_svg, 10);
+                    remove_filter('wp_update_attachment_metadata', $prime_dimensions, 5);
+                }
                 if ($staged !== null) {
                     remove_filter('wp_handle_sideload_prefilter', $upload_filter);
                 }
@@ -1322,7 +1348,6 @@ final class LSE_Importer
             }
         }
         if ($is_svg) {
-            $root = $xml->documentElement;
             if ($raw !== $clean_svg) {
                 update_post_meta(
                     $attachment,
@@ -1330,41 +1355,10 @@ final class LSE_Importer
                     $hash,
                 );
             }
-            $view = preg_split(
-                '/[\s,]+/',
-                trim(
-                    $root->getAttribute('viewBox') ?:
-                    $root->getAttribute('viewbox'),
-                ),
-            );
-            $dimension = static function ($value, $fallback) {
-                return preg_match(
-                    '/^([0-9]+(?:\.[0-9]+)?)(?:px)?$/D',
-                    $value,
-                    $m,
-                )
-                    ? (float) $m[1]
-                    : (float) $fallback;
-            };
-            $width = $dimension($root->getAttribute('width'), $view[2] ?? 0);
-            $height = $dimension($root->getAttribute('height'), $view[3] ?? 0);
             $meta = wp_get_attachment_metadata($attachment);
-            $meta = is_array($meta) ? $meta : [];
-            if (
-                $width > 0 &&
-                $height > 0 &&
-                $width <= 100000 &&
-                $height <= 100000 &&
-                (empty($meta['width']) || empty($meta['height']))
-            ) {
-                $meta['width'] = (int) ceil($width);
-                $meta['height'] = (int) ceil($height);
-                $meta['file'] = get_post_meta(
-                    $attachment,
-                    '_wp_attached_file',
-                    true,
-                );
-                wp_update_attachment_metadata($attachment, $meta);
+            $with_dimensions = self::svg_metadata($meta, $attachment, $svg_dimensions);
+            if ($with_dimensions !== $meta) {
+                wp_update_attachment_metadata($attachment, $with_dimensions);
             }
         }
         $saved = self::register_asset(
@@ -1380,6 +1374,47 @@ final class LSE_Importer
         $positions[$source] = array_key_last($job['assets']);
         return $saved;
     }
+    private static function svg_dimensions($root)
+    {
+        $view = preg_split(
+            '/[\s,]+/',
+            trim(
+                $root->getAttribute('viewBox') ?:
+                $root->getAttribute('viewbox'),
+            ),
+        );
+        $dimension = static function ($value, $fallback) {
+            return preg_match(
+                '/^([0-9]+(?:\.[0-9]+)?)(?:px)?$/D',
+                $value,
+                $m,
+            )
+                ? (float) $m[1]
+                : (float) $fallback;
+        };
+        $width = $dimension($root->getAttribute('width'), $view[2] ?? 0);
+        $height = $dimension($root->getAttribute('height'), $view[3] ?? 0);
+        if ($width <= 0 || $height <= 0 || $width > 100000 || $height > 100000) {
+            return [];
+        }
+        return ['width' => (int) ceil($width), 'height' => (int) ceil($height)];
+    }
+
+    private static function svg_metadata($metadata, $id, $dimensions)
+    {
+        if (!$dimensions || (!empty($metadata['width']) && !empty($metadata['height']))) {
+            return $metadata;
+        }
+        $metadata = is_array($metadata) ? $metadata : [];
+        foreach ($dimensions as $axis => $size) {
+            if (empty($metadata[$axis])) {
+                $metadata[$axis] = $size;
+            }
+        }
+        $metadata['file'] ??= get_post_meta($id, '_wp_attached_file', true);
+        return $metadata;
+    }
+
     private static function register_asset(
         $input,
         &$job,

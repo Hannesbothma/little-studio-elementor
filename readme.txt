@@ -3,7 +3,7 @@ Contributors: littlestudio
 Requires at least: 6.8
 Tested up to: 7.1.4
 Requires PHP: 8.0
-Stable tag: 0.12.35
+Stable tag: 0.12.36
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -182,6 +182,9 @@ The WordPress capture engine fetches public pages on request; no source scripts,
 PHP files, account data or application backends are installed by capture.
 
 == Changelog ==
+
+= 0.12.36 =
+For SVGs with dimensions or a usable viewBox, supply their size during upload from the validated local file. This avoids Elementor requesting the image back from the same WordPress site.
 
 = 0.12.35 =
 Verify page saves and restores. Preserve published and section links, match media to its origin, reuse captured media, and include saved-preview observations in the final report.

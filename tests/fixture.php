@@ -27,6 +27,11 @@ add_filter( 'pre_http_request', static function( $reply, $args, $url ) {
             ? [ 'text/html', '<title>Staged media</title><main><h1>Room</h1><img src="photo.png" alt="Room photo"></main>' ]
             : [ 'image/png', $files['/lse-capture/pixel.png'][1] . $m[1] ];
     }
+    if (preg_match('~^/lse-capture/svg-geometry/([a-f0-9-]+)/(?:(shape\.svg))?$~D', $path, $match)) {
+        $files[$path] = empty($match[2])
+            ? ['text/html', '<title>SVG test</title><main><img src="shape.svg" alt="Shape"></main>']
+            : ['image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-3 -2 96 44"><title>'.$match[1].'</title><rect width="96" height="44"/></svg>'];
+    }
     if ( $path === '/lse-capture/private-redirect' ) { return [ 'headers' => [ 'location' => 'http://127.0.0.1/private' ], 'body' => '', 'response' => [ 'code' => 302, 'message' => 'Found' ], 'cookies' => [] ]; }
     if ( ! isset( $files[$path] ) ) { return [ 'headers' => [], 'body' => '', 'response' => [ 'code' => 404, 'message' => 'Not found' ], 'cookies' => [] ]; }
     return [ 'headers' => [ 'content-type' => $files[$path][0] ], 'body' => $files[$path][1], 'response' => [ 'code' => 200, 'message' => 'OK' ], 'cookies' => [] ];
@@ -66,12 +71,35 @@ add_action('added_post_meta', static function ($meta_id, $post, $key) {
         throw new RuntimeException('Interrupted draft reservation for recovery test.');
     }
 }, 10, 3);
+// Record the first metadata seen just before Elementor's SVG filter at priority 10.
+add_filter('wp_update_attachment_metadata', static function ($data, $id) {
+    if (str_starts_with(wp_basename((string) get_attached_file($id, true)), 'lse-svg-geometry-')) {
+        add_post_meta($id, '_lse_test_svg_initial', [$data['width'] ?? null, $data['height'] ?? null], true);
+    }
+    return $data;
+}, 9, 2);
+add_filter('wp_get_attachment_url', static function ($url, $id) {
+    if (!str_starts_with(wp_basename((string) get_attached_file($id, true)), 'lse-svg-geometry-')) {
+        return $url;
+    }
+    foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 8) as $frame) {
+        if (($frame['function'] ?? '') === 'set_svg_meta_data' &&
+            str_starts_with($frame['class'] ?? '', 'Elementor\\')) {
+            add_post_meta($id, '_lse_test_svg_lookup', 1);
+            // Count the attempted HTTP lookup and let the fixture finish on one worker.
+            return get_attached_file($id, true);
+        }
+    }
+    return $url;
+}, 10, 2);
 // Installed only into a disposable Playground site; never included in plugin ZIPs.
 add_action( 'wp_ajax_lse_test', static function() {
     if ( ! current_user_can( 'manage_options' ) || ! check_ajax_referer( 'lse_import', 'nonce', false ) ) { wp_send_json_error( [ 'message' => 'Forbidden test request.' ], 403 ); }
     $input = json_decode( wp_unslash( $_POST['payload'] ?? '{}' ), true ); $id = (int) ( $input['id'] ?? 0 );
     try {
         switch ( $input['operation'] ?? 'inspect' ) {
+            case 'svg-geometry':
+                wp_send_json_success(['initial'=>get_post_meta($id, '_lse_test_svg_initial', true), 'lookups'=>count(get_post_meta($id, '_lse_test_svg_lookup')), 'meta'=>wp_get_attachment_metadata($id)]);
             case 'stream-media-digests':
                 $base = dirname(get_attached_file($id));
                 $sizes = [];
