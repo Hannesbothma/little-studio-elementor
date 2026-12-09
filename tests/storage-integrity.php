@@ -131,6 +131,9 @@ $method = new ReflectionMethod(
     LSE_Importer::class,
     'attachment_used_elsewhere',
 );
+if (PHP_VERSION_ID < 80100) {
+    $method->setAccessible(true);
+}
 $attachment = wp_insert_attachment([
     'post_title' => $token,
     'post_mime_type' => 'image/png',

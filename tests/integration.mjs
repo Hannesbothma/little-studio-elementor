@@ -1,7 +1,7 @@
 import { handleEditorPrompts } from "./editor-prompts.mjs";
 import { chromium } from "playwright";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 const origin = process.env.LSE_TEST_URL || "http://127.0.0.1:9415";
@@ -132,13 +132,14 @@ for (let i = 1; i <= 3; i++)
     url: "https://source.example/pixel-" + i + ".png",
     name: "pixel-" + i + ".png",
   });
-// Keep the slow-upload-budget case fresh even after preflight reuse tests seed the Library.
+// Keep repeat runs cold while preserving content reuse between the four aliases.
+const slowUploadMarker = Buffer.from(randomUUID());
 fixture.assets.forEach((asset) => {
   asset.data =
     "data:image/png;base64," +
     Buffer.concat([
       Buffer.from(asset.data.split(",")[1], "base64"),
-      Buffer.from("slow-budget-unique"),
+      slowUploadMarker,
     ]).toString("base64");
 });
 try {

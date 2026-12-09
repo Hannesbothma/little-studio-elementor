@@ -169,6 +169,9 @@ foreach ([33, 34, 35] as $total) {
 // A lost response always replays the append journal. Only a complete, verified
 // positive acknowledgement can use its compact metadata.
 $acknowledged = new ReflectionMethod(LSE_Capture::class, 'acknowledged_checkpoint');
+if (PHP_VERSION_ID < 80100) {
+    $acknowledged->setAccessible(true);
+}
 $journal_source = 'https://93.184.216.34/journal/';
 foreach (['legacy', 'missing-proof', 'extra-fragment', 'truncated', 'altered-tail'] as $failure) {
     $requests = [];

@@ -188,10 +188,12 @@ try {
           await css(features, "border-top-color"),
           "rgb(135, 145, 160)",
         );
-        assert.equal(
-          (await css(menu, "justify-content")).replace(/^flex-/, ""),
-          fixture.right ? "end" : "start",
-        );
+        const menuBox = await menu.boundingBox();
+        const edgeButton = await (fixture.right ? features : description).boundingBox();
+        const inset = fixture.right
+          ? menuBox.x + menuBox.width - edgeButton.x - edgeButton.width
+          : edgeButton.x - menuBox.x;
+        assert(Math.abs(inset - 10) < 1, "Tab buttons should align to the source menu's padded edge");
         assert.equal(
           await css(heading, "font-size"),
           (width >= 1800 ? 48 : 28) + "px",

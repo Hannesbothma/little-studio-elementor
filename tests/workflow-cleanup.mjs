@@ -33,6 +33,7 @@ try {
     .waitFor();
   assert(await tab.locator("#lse-flow-dialog").isHidden());
   await tab.locator("#lse-capture-copy").click();
+  await tab.locator("#lse-capture-copy").filter({ hasText: /^Copied$/ }).waitFor();
   assert.match(
     await tab.evaluate(() => navigator.clipboard.readText()),
     /under maintenance/,
@@ -83,6 +84,7 @@ try {
   assert(await tab.locator("#lse-background-task").isHidden());
   await finalReport.waitFor();
   await finalReport.getByRole("button", { name: "Copy report" }).click();
+  await finalReport.getByRole("button", { name: "Copied", exact: true }).waitFor();
   const report = await tab.evaluate(() => navigator.clipboard.readText());
   assert.match(report, /Report format 2/);
   assert.match(report, /Source styling kept/);

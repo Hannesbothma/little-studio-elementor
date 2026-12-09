@@ -193,7 +193,9 @@ try {
     seedId,
   );
   assert.match(JSON.stringify(edited.elements), /Native Elementor edit/);
-  await tab.locator("main [data-lse-copy-report]").click();
+  const copyReport = tab.locator("main [data-lse-copy-report]");
+  await copyReport.click();
+  await copyReport.filter({ hasText: /^Copied$/ }).waitFor();
   const report = await tab.evaluate(() => navigator.clipboard.readText());
   assert.match(report, /Skipped page · Unconvertible Suite/);
   assert.match(

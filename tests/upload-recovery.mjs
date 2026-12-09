@@ -74,25 +74,50 @@ try {
       return result;
     };
   });
-  const refusals = [];
-  await tab.route("**/admin-ajax.php", async (route) => {
-    const body = route.request().postDataBuffer()?.toString() || "";
-    const action = body.match(/name="action"\r?\n\r?\n([^\r\n]+)/)?.[1];
-    if (
-      action === "lse_assets" ||
-      (action === "lse_asset" && body.includes('filename="blocked.svg"'))
-    ) {
-      refusals.push(action);
-      console.log("Refusing", action);
-      return route.fulfill({
-        status: action === "lse_assets" ? 403 : 504,
-        contentType: "text/html",
-        headers: { "x-request-id": "qa-refusal" },
-        body: "<h1>Forbidden</h1>",
-      });
-    }
-    await route.continue();
-  });
+  // Intercept only the simulated refusals. Native browser uploads retain their
+  // multipart file bodies when Chromium sends them directly to Playground.
+  const injectRefusals = async (sessionFailure) => {
+    await tab.evaluate((sessionFailure) => {
+      window.lseTestRefusals = [];
+      window.lseTestSkips = 0;
+      const original = window.fetch.bind(window);
+      let denyStatus = false;
+      window.fetch = (url, options) => {
+        const form = options?.body;
+        const action = form instanceof FormData ? form.get("action") : null;
+        if (action === "lse_skip_asset") window.lseTestSkips++;
+        const batch = action === "lse_assets";
+        const blockedFile =
+          !sessionFailure &&
+          action === "lse_asset" &&
+          form.get("file")?.name === "blocked.svg";
+        const expired = sessionFailure && denyStatus && action === "lse_status";
+        if (!batch && !blockedFile && !expired) return original(url, options);
+        if (batch) denyStatus = true;
+        window.lseTestRefusals.push(action);
+        const response = expired
+          ? Response.json(
+              {
+                success: false,
+                data: { message: "Your WordPress session expired." },
+              },
+              { status: 403 },
+            )
+          : new Response("<h1>Forbidden</h1>", {
+              status: blockedFile ? 504 : 403,
+              headers: {
+                "Content-Type": "text/html",
+                "x-request-id": "qa-refusal",
+              },
+            });
+        Object.defineProperty(response, "url", {
+          value: new URL(url, location.href).href,
+        });
+        return Promise.resolve(response);
+      };
+    }, sessionFailure);
+  };
+  await injectRefusals(false);
   await tab.locator("#lse-file").setInputFiles({
     name: "recovery.json",
     mimeType: "application/json",
@@ -100,13 +125,36 @@ try {
   });
   await tab.locator("#lse-import").click();
   console.log("Started upload test");
-  await tab.locator("#lse-skip-item").waitFor({ timeout: 90000 });
+  // Bound each distinct recovery step. A single wall clock here also counts
+  // preparation, media lookup, status reconciliation and the first real upload.
+  try {
+    for (const action of ["lse_assets", "lse_asset"]) {
+      await tab.waitForFunction(
+        (expected) => window.lseTestRefusals.includes(expected),
+        action,
+        { timeout: 90000 },
+      );
+    }
+    await tab.locator("#lse-skip-item").waitFor({ timeout: 90000 });
+  } catch (error) {
+    console.error(
+      await tab.evaluate(() => ({
+        refusals: window.lseTestRefusals,
+        progress: document.querySelector("#lse-current").textContent,
+        item: document.querySelector("#lse-error-item-title").textContent,
+        reason: document.querySelector("#lse-error-item-location").textContent,
+        status: document.querySelector("#lse-status").textContent,
+        skipHidden: document.querySelector("#lse-skip-item").hidden,
+        busy: LSEAdmin.busy,
+      })),
+    );
+    throw error;
+  }
   assert.match(
     await tab.locator("#lse-error-item-title").textContent(),
     /blocked.svg/,
   );
   assert(await tab.locator("#lse-final-report").isHidden());
-  const copied = () => tab.evaluate(() => navigator.clipboard.readText());
   await tab.locator("#lse-skip-item").click();
   await tab
     .getByRole("button", { name: "Skip this page and continue" })
@@ -129,7 +177,10 @@ try {
     { timeout: 120000 },
   );
   const job = await tab.evaluate(() => LSEAdmin.job);
-  assert.deepEqual(refusals, ["lse_assets", "lse_asset"]);
+  assert.deepEqual(await tab.evaluate(() => window.lseTestRefusals), [
+    "lse_assets",
+    "lse_asset",
+  ]);
   assert.equal(job.pages[0].done, true);
   assert.equal(job.pages[1].skipped, true);
   assert.equal(job.pages[1].done, false);
@@ -152,8 +203,10 @@ try {
   await tab.reload({ waitUntil: "domcontentloaded" });
   await tab.waitForFunction((id) => LSEAdmin.job?.id === id, job.id);
   await tab.locator("#lse-project").waitFor();
-  await tab.locator("main [data-lse-copy-report]").click();
-  const final = await copied();
+  const copyButton = tab.locator("main [data-lse-copy-report]");
+  await copyButton.click();
+  await copyButton.filter({ hasText: /^Copied$/ }).waitFor({ timeout: 120000 });
+  const final = await tab.evaluate(() => navigator.clipboard.readText());
   for (const part of [
     "ready",
     "1/3 pages",
@@ -176,31 +229,7 @@ try {
   );
   // A lost session affects every item. Keep progress, record both refusals
   // and never offer to skip the file that happened to be in flight.
-  await tab.unroute("**/admin-ajax.php");
-  let denyStatus = false;
-  let skipRequests = 0;
-  await tab.route("**/admin-ajax.php", async (route) => {
-    const body = route.request().postDataBuffer()?.toString() || "";
-    const action = body.match(/name="action"\r?\n\r?\n([^\r\n]+)/)?.[1];
-    if (action === "lse_assets") {
-      denyStatus = true;
-      return route.fulfill({
-        status: 403,
-        contentType: "text/html",
-        body: "<h1>Forbidden</h1>",
-      });
-    }
-    if (denyStatus && action === "lse_status")
-      return route.fulfill({
-        status: 403,
-        json: {
-          success: false,
-          data: { message: "Your WordPress session expired." },
-        },
-      });
-    if (action === "lse_skip_asset") skipRequests++;
-    await route.continue();
-  });
+  await injectRefusals(true);
   input.site_id = randomUUID();
   input.title = "Session refusal";
   input.pages = input.pages.slice(0, 1);
@@ -229,9 +258,12 @@ try {
     null,
     { timeout: 120000 },
   );
-  assert(denyStatus);
+  assert.deepEqual(await tab.evaluate(() => window.lseTestRefusals), [
+    "lse_assets",
+    "lse_status",
+  ]);
   assert(await tab.locator("#lse-skip-item").isHidden());
-  assert.equal(skipRequests, 0);
+  assert.equal(await tab.evaluate(() => window.lseTestSkips), 0);
   assert(await tab.locator("#lse-final-report").isHidden());
   const paused = await tab.evaluate(() => LSEAdmin.importReport());
   assert(paused.includes("session expired"));

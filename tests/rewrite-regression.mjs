@@ -1,5 +1,5 @@
 import{PHP}from'@php-wasm/universal';import{loadNodeRuntime}from'@php-wasm/node';import{readFile,readdir}from'node:fs/promises';import assert from'node:assert/strict';
-const php=new PHP(await loadNodeRuntime('8.3',{emscriptenOptions:{processId:1}}));
+const php=new PHP(await loadNodeRuntime(process.env.LSE_TEST_PHP || '8.3',{emscriptenOptions:{processId:1}}));
 try{
  for(const file of await readdir('includes'))if(file.endsWith('.php'))php.writeFile('/'+file,await readFile('includes/'+file));
  const r=await php.run({code:`<?php
