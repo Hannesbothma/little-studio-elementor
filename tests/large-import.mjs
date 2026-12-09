@@ -9,9 +9,9 @@ try{
   const validated=M.validate(many);if(validated.pages.length!==201||validated.assets.length!==201)throw Error('Import counts were clipped');
   const deep=structuredClone(plain);deep.site_css='';deep.pages[0].css='';deep.pages[0].html='<main>'+'<div>'.repeat(140)+'<h1>Deep heading</h1>'+'</div>'.repeat(140)+Array.from({length:4001},(_,i)=>'<p>Editable item '+i+'</p>').join('')+'</main>';
   const convertedMany=await M.convert(M.validate(deep),deep.pages[0],{map:{},preserveCSS:true,layout:'elementor_canvas'});if(convertedMany.counts.native<=4000)throw Error('Generated element count was clipped');
-  const identity=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('large-import-'+LSE_CONFIG.version)))].map(v=>v.toString(16).padStart(2,'0')).join('');
+  const identity=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode('large-import-'+LSE_CONFIG.version+'-'+crypto.randomUUID())))].map(v=>v.toString(16).padStart(2,'0')).join('');
   const job=await request('prepare',{fingerprint:identity,site_id:plain.site_id,title:plain.title,pages:plain.pages.map(({key,title,slug,url,parent_key})=>({key,title,slug,url,parent_key})),layout:'elementor_canvas',scripts:false,site:plain.site});
-  const binary=atob(pixel),image=new Uint8Array(9*1024*1024);for(let i=0;i<binary.length;i++)image[i]=binary.charCodeAt(i);
+  const binary=atob(pixel),image=new Uint8Array(9*1024*1024);for(let i=0;i<binary.length;i++)image[i]=binary.charCodeAt(i);crypto.getRandomValues(image.subarray(image.length-16));
   const media=await request('asset',{job:job.id,url:'https://source.example/large-image.png'},new File([image],'large-import-image.png',{type:'image/png'}));
   await request('test',{operation:'suite-media-only',id:media.id});
   const duplicate=await request('asset',{job:job.id,url:'https://source.example/suite-image.png'},new File([image],'suite-image.png',{type:'image/png'}));if(duplicate.id!==media.id||!duplicate.reused)throw Error('Suite media was duplicated');
@@ -21,7 +21,7 @@ try{
   const css='/*'+'r'.repeat(17*1024*1024)+'*/\n__LSE_SCOPE__ .large-style-check h1{color:rgb(13,79,131)}';
   const saved=await request('page',{job:job.id,key:'large',elements,css,source,compact:true});if(!saved.saved)throw Error('Large CSS was not saved');
   let ready;do{ready=await request('finish',{job:job.id});}while(ready.state==='finishing');
-  const stats=await request('test',{operation:'large-stats',id:job.pages[0].id});if(stats.cssBytes<=16*1024*1024||stats.sourceBytes<=3*1024*1024||stats.settingsBytes<=512*1024)throw Error('Large content was truncated');
+  const stats=await request('test',{operation:'large-stats',id:job.pages[0].id});for(const [field,minimum] of Object.entries({cssBytes:16*1024*1024,sourceBytes:3*1024*1024,settingsBytes:512*1024})){if(!(stats[field]>minimum))throw Error(field+' was '+stats[field]+' bytes; expected more than '+minimum);}
   return {job:ready,stats,validatedPages:validated.pages.length,validatedAssets:validated.assets.length,convertedNative:convertedMany.counts.native,largeMediaBytes:image.length,suiteMediaReused:true,unsafeCSSDenied:unsafeDenied};
  });
  await page.goto(result.job.pages[0].preview_url,{waitUntil:'domcontentloaded'});await page.getByRole('heading',{name:'Large stylesheet import',exact:true}).waitFor();assert.equal(await page.getByRole('heading',{name:'Large stylesheet import',exact:true}).evaluate(n=>getComputedStyle(n).color),'rgb(13, 79, 131)');

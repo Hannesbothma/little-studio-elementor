@@ -22,7 +22,7 @@ trait LSE_Page_Save
             ]),
         );
     }
-    private static function begin_page_save($id, $job)
+    private static function begin_page_save($id, $job, $restore_token = '')
     {
         $meta = get_post_meta($id);
         unset($meta['_lse_save_journal'], $meta['_lse_save_before']);
@@ -32,6 +32,7 @@ trait LSE_Page_Save
         unset($values);
         $journal = [
             'job' => $job,
+            'restore_token' => $restore_token,
             'before' => [
                 'post' => self::post_snapshot($id),
                 'meta' => array_map([__CLASS__, 'meta_hash'], $meta),
@@ -39,8 +40,8 @@ trait LSE_Page_Save
             'meta' => [],
             'post' => [],
         ];
-        update_post_meta($id, '_lse_save_before', wp_slash($meta));
-        update_post_meta($id, '_lse_save_journal', wp_slash($journal));
+        self::write_checkpoint_meta($id, '_lse_save_before', $meta);
+        self::write_checkpoint_meta($id, '_lse_save_journal', $journal);
         self::$save_tracking = ['id' => $id, 'journal' => $journal];
         $meta_callback = static function ($check, $post_id, $key, $value) {
             if (
@@ -65,10 +66,10 @@ trait LSE_Page_Save
                         : array_fill(0, max(1, count($current)), $value));
             $allowed[] = self::meta_hash($intended);
             self::$save_tracking['journal']['meta'][$key] = $allowed;
-            update_post_meta(
+            self::write_checkpoint_meta(
                 $post_id,
                 '_lse_save_journal',
-                wp_slash(self::$save_tracking['journal']),
+                self::$save_tracking['journal'],
             );
             return $check;
         };
@@ -95,10 +96,10 @@ trait LSE_Page_Save
                 foreach ($after as $field => $value) {
                     self::$save_tracking['journal']['post'][$field][] = $value;
                 }
-                update_post_meta(
+                self::write_checkpoint_meta(
                     self::$save_tracking['id'],
                     '_lse_save_journal',
-                    wp_slash(self::$save_tracking['journal']),
+                    self::$save_tracking['journal'],
                 );
             }
             return $data;
@@ -110,6 +111,49 @@ trait LSE_Page_Save
             PHP_INT_MAX,
         ];
     }
+    // WordPress returns false for both a failed write and an unchanged value.
+    private static function write_checkpoint_meta($id, $key, $value)
+    {
+        update_post_meta($id, $key, wp_slash($value));
+        if (get_post_meta($id, $key) !== [$value]) {
+            self::storage_error($key);
+        }
+    }
+
+    private static function storage_error($field)
+    {
+        throw new LSE_Import_Error(
+            'WordPress could not store the expected value for ' .
+                $field .
+                '. Check database write and size limits before retrying.',
+            [
+                'code' => 'storage_mismatch',
+                'field' => $field,
+                'recoverable' => true,
+                'retryable' => true,
+            ],
+        );
+    }
+
+    // Read once after the save. Compare Elementor's normalized values from the
+    // metadata hooks, including writes WordPress silently rejected.
+    private static function verify_page_writes($id, $fields)
+    {
+        wp_cache_delete($id, 'post_meta');
+        foreach ($fields as $field) {
+            $intents = self::$save_tracking['journal']['meta'][$field] ?? [];
+            if (
+                $intents &&
+                !hash_equals(
+                    end($intents),
+                    self::meta_hash(get_post_meta($id, $field)),
+                )
+            ) {
+                self::storage_error($field);
+            }
+        }
+    }
+
     private static function stop_page_tracking()
     {
         foreach (self::$save_callbacks as [$hook, $callback, $priority]) {
@@ -242,6 +286,17 @@ trait LSE_Page_Save
             delete_post_meta($id, $key);
             foreach ($before_values[$key] ?? [] as $value) {
                 add_post_meta($id, $key, wp_slash($value));
+            }
+        }
+        wp_cache_delete($id, 'post_meta');
+        foreach (array_keys($journal['meta']) as $key) {
+            if (
+                !self::same_values(
+                    get_post_meta($id, $key),
+                    $before_values[$key] ?? [],
+                )
+            ) {
+                self::storage_error($key);
             }
         }
         delete_post_meta($id, '_elementor_css');

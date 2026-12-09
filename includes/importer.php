@@ -56,7 +56,10 @@ final class LSE_Importer
     private static function store($job)
     {
         $job['updated'] = time();
-        update_option(self::key($job['id']), $job, false);
+        $key = self::key($job['id']);
+        if (!update_option($key, $job, false) && get_option($key) !== $job) {
+            self::storage_error('import checkpoint');
+        }
         self::store_summary($job);
         return $job;
     }
@@ -510,6 +513,77 @@ final class LSE_Importer
         }
         return ['assets' => $saved];
     }
+    public static function captured_assets($input)
+    {
+        $items = $input['assets'] ?? null;
+        if (!is_array($items) || !$items || count($items) > 8) {
+            throw new RuntimeException('Invalid captured media batch.');
+        }
+        $saved = [];
+        $processed = 0;
+        // Use the upload path when a host customizes how browser uploads are handled.
+        if (has_filter('wp_handle_upload_overrides') ||
+            has_filter('pre_move_uploaded_file') || has_filter('wp_handle_upload')) {
+            return ['assets' => [], 'processed' => count($items)];
+        }
+        $lock = self::lock($input['job'] ?? '');
+        try {
+            $job = self::load($lock['id']);
+            $capture = $input['capture'] ?? '';
+            if (isset($job['stream']['capture_id']) && $capture !== $job['stream']['capture_id']) {
+                return ['assets' => [], 'processed' => count($items)];
+            }
+            $records = LSE_Capture::staged_media_records($capture, $input['from'] ?? null);
+            if (!$records) {
+                return ['assets' => [], 'processed' => count($items)];
+            }
+            $positions = self::asset_positions($job);
+            $deadline = microtime(true) + self::batch_seconds();
+            foreach ($items as $item) {
+                if ($processed && microtime(true) >= $deadline) {
+                    break;
+                }
+                ++$processed;
+                $index = $item['index'] ?? null;
+                $source = $item['url'] ?? '';
+                $name = sanitize_file_name($item['name'] ?? '');
+                if (!is_int($index) || !isset($records[$index]['data']) || !$name ||
+                    !is_string($source) || !preg_match('~^https://little-studio-assets\.invalid/capture/([a-f0-9]{64})\.[a-z0-9.+-]+$~D', $source, $match)) {
+                    continue;
+                }
+                if (isset($positions[$source])) {
+                    $saved[] = $job['assets'][$positions[$source]];
+                    continue;
+                }
+                $bytes = base64_decode($records[$index]['data'], true);
+                if (!is_string($bytes) || !hash_equals($match[1], hash('sha256', $bytes))) {
+                    continue;
+                }
+                $file = wp_tempnam($name);
+                if (!$file) {
+                    continue;
+                }
+                try {
+                    $size = strlen($bytes);
+                    if (file_put_contents($file, $bytes) !== $size) {
+                        continue;
+                    }
+                    unset($bytes);
+                    $staged = ['tmp_name' => $file, 'name' => $name, 'size' => $size,
+                        'type' => $records[$index]['type'] ?? '', 'error' => UPLOAD_ERR_OK];
+                    $saved[] = self::save_asset($item, $job, $positions, $staged);
+                } finally {
+                    if (is_file($file)) {
+                        wp_delete_file($file);
+                    }
+                }
+            }
+            return ['assets' => $saved, 'processed' => $processed];
+        } finally {
+            self::unlock($lock);
+        }
+    }
+
     private static function page_result($job, $index, $input)
     {
         if (!empty($input['compact'])) {
@@ -810,7 +884,18 @@ final class LSE_Importer
         $job = self::load($input['job'] ?? '');
         $ids = array_values(array_unique(array_column($job['assets'], 'id')));
         $id = (int) ($input['attachment'] ?? 0);
-        if ($id) {
+        $batch = $input['attachments'] ?? null;
+        if ($batch !== null) {
+            if (!is_array($batch) || !$batch || count($batch) > 3 || $id || !empty($input['retry'])) {
+                throw new RuntimeException('Invalid image processing batch.');
+            }
+            foreach ($batch as $candidate) {
+                if (!is_int($candidate) || !in_array($candidate, $ids, true)) {
+                    throw new RuntimeException('This image does not belong to this import.');
+                }
+            }
+            $ids = array_unique($batch);
+        } elseif ($id) {
             if (!in_array($id, $ids, true)) {
                 throw new RuntimeException(
                     'This image does not belong to this import.',
@@ -824,11 +909,22 @@ final class LSE_Importer
                 static fn($id) => current_user_can('edit_post', $id),
             ),
         );
-        $work = LSE_Media::process(
-            $ids,
-            !empty($input['retry']),
-            !empty($input['restore_skipped']),
-        );
+        if ($batch === null) {
+            $work = LSE_Media::process($ids, !empty($input['retry']), !empty($input['restore_skipped']));
+        } else {
+            // Release the worker lock between originals, as the cron worker does.
+            $deadline = microtime(true) + self::batch_seconds();
+            $work = ['processed' => 0, 'busy' => false];
+            foreach ($ids as $candidate) {
+                $one = LSE_Media::process([$candidate]);
+                $work['processed'] += $one['processed'];
+                $work['busy'] = $one['busy'];
+                if ($one['busy'] || (empty($one['completed']) && $one['processed']) ||
+                    microtime(true) >= $deadline) {
+                    break;
+                }
+            }
+        }
         return $work + [
             'media' => LSE_Media::status(
                 array_column($job['assets'], 'id'),
@@ -979,7 +1075,7 @@ final class LSE_Importer
         }
         return $positions;
     }
-    private static function save_asset($input, &$job, &$positions)
+    private static function save_asset($input, &$job, &$positions, $staged = null)
     {
         $started = microtime(true);
         if ($job['state'] !== 'importing') {
@@ -992,11 +1088,11 @@ final class LSE_Importer
         if (isset($positions[$source])) {
             return $job['assets'][$positions[$source]];
         }
-        $file = $_FILES['file'] ?? null;
+        $file = $staged ?? $_FILES['file'] ?? null;
         if (
             !is_array($file) ||
             (int) $file['error'] !== UPLOAD_ERR_OK ||
-            !is_uploaded_file($file['tmp_name']) ||
+            ($staged === null && !is_uploaded_file($file['tmp_name'])) ||
             $file['size'] < 1 ||
             $file['size'] > wp_max_upload_size()
         ) {
@@ -1059,7 +1155,10 @@ final class LSE_Importer
                     'The SVG file could not be sanitised safely.',
                 );
             }
-            file_put_contents($file['tmp_name'], $clean_svg);
+            if (file_put_contents($file['tmp_name'], $clean_svg) !== strlen($clean_svg)) {
+                throw new RuntimeException('WordPress could not store the sanitized SVG.');
+            }
+            $file['size'] = strlen($clean_svg);
             $types = ['svg' => 'image/svg+xml'];
         } else {
             $checked = wp_check_filetype_and_ext(
@@ -1167,14 +1266,23 @@ final class LSE_Importer
                     3,
                 );
             }
+            // Elementor and site plugins use the upload prefilter to check file contents.
+            // For this local copy apply their rules during the core sideload validation.
+            $upload_filter = static function ($candidate) {
+                return apply_filters('wp_handle_upload_prefilter', $candidate);
+            };
+            if ($staged !== null) {
+                add_filter('wp_handle_sideload_prefilter', $upload_filter);
+            }
             try {
-                $attachment = media_handle_upload(
-                    'file',
-                    0,
-                    ['post_title' => self::asset_title($file['name'])],
-                    ['test_form' => false, 'mimes' => $types],
-                );
+                $post = ['post_title' => self::asset_title($file['name'])];
+                $attachment = $staged === null
+                    ? media_handle_upload('file', 0, $post, ['test_form' => false, 'mimes' => $types])
+                    : media_handle_sideload($file, 0, null, $post);
             } finally {
+                if ($staged !== null) {
+                    remove_filter('wp_handle_sideload_prefilter', $upload_filter);
+                }
                 if ($defer) {
                     remove_filter(
                         'intermediate_image_sizes_advanced',
@@ -2060,8 +2168,10 @@ final class LSE_Importer
             }
             $page = $job['pages'][$index];
             if ($page['done']) {
-                delete_post_meta($page['id'], '_lse_save_journal');
-                delete_post_meta($page['id'], '_lse_save_before');
+                $journal = get_post_meta($page['id'], '_lse_save_journal', true);
+                if (empty($journal['restore_token']) || $journal['restore_token'] === ($page['restore_token'] ?? null)) {
+                    self::end_page_save($page['id']);
+                }
                 return self::page_result($job, $index, $input);
             }
             if ($job['state'] !== 'importing') {
@@ -2441,6 +2551,7 @@ final class LSE_Importer
                     $input['elements'] ?? [],
                 );
             }
+            self::verify_page_writes($id, ['_elementor_data', '_elementor_page_settings', '_lse_css', '_lse_source', '_lse_js', '_lse_scripts_enabled', '_lse_seo']);
             unset($job['pages'][$index]['skipped']);
             $job['pages'][$index]['done'] = true;
             $job['pages'][$index]['stamp'] = self::stamp($id);
@@ -3220,6 +3331,9 @@ final class LSE_Importer
     public static function status($input)
     {
         $job = self::load($input['job'] ?? '');
+        if (!empty($input['navigation_progress'])) {
+            return self::navigation_progress($job);
+        }
         if (!empty($input['for_removal'])) {
             $shared_cache = [];
             $pages = [];
@@ -3365,6 +3479,7 @@ final class LSE_Importer
                 $job['timing'],
                 $job['media'],
                 $job['background'],
+                array_sum(array_map(static fn($report) => $report['stream_links']['pending_native'] ?? 0, $job['reports'] ?? [])),
             );
         }
         return $job;

@@ -207,6 +207,7 @@ final class LSE_Plugin
             'skip_page',
             'import_diagnostics',
             'asset_lookup',
+            'captured_assets',
             'media_process',
             'media_skip',
             'stream_prepare',

@@ -86,6 +86,7 @@ trait LSE_Management
             $deleted_assets = [];
             $kept_assets = [];
             $failed_assets = [];
+            $failed_menu = 0;
             if (!$kept) {
                 foreach ($job['templates'] ?? [] as $template) {
                     $id = (int) $template['id'];
@@ -94,12 +95,21 @@ trait LSE_Management
                     }
                     if (
                         get_post_meta($id, '_lse_job', true) !== $job['id'] ||
-                        self::template_used_elsewhere(
-                            $id,
-                            array_column($job['pages'], 'id'),
-                        ) ||
                         !current_user_can('delete_post', $id)
                     ) {
+                        $retained_templates[] = $id;
+                        continue;
+                    }
+                    $used = self::template_used_elsewhere(
+                        $id,
+                        array_column($job['pages'], 'id'),
+                    );
+                    if ($used === null) {
+                        $failed_templates[] = $id;
+                        $retained_templates[] = $id;
+                        continue;
+                    }
+                    if ($used) {
                         $retained_templates[] = $id;
                         continue;
                     }
@@ -119,21 +129,37 @@ trait LSE_Management
                         array_column($job['pages'], 'id'),
                         $removed_templates,
                     );
-                    if (
-                        !empty($job['menu']) &&
-                        !self::menu_used_elsewhere(
+                    if (!empty($job['menu'])) {
+                        $menu_used = self::menu_used_elsewhere(
                             (int) $job['menu'],
                             $excluded,
-                        )
-                    ) {
-                        $result = wp_delete_nav_menu($job['menu']);
-                        if (!is_wp_error($result) && $result) {
-                            $job['menu'] = 0;
+                        );
+                        if ($menu_used === null) {
+                            $failed_menu = (int) $job['menu'];
+                        } elseif (!$menu_used) {
+                            $result = wp_delete_nav_menu($job['menu']);
+                            if ($result === false) {
+                                global $wpdb;
+                                $exists = $wpdb->get_var(
+                                    $wpdb->prepare(
+                                        "SELECT term_id FROM {$wpdb->term_taxonomy} WHERE term_id = %d AND taxonomy = 'nav_menu' LIMIT 1",
+                                        (int) $job['menu'],
+                                    ),
+                                );
+                                $result =
+                                    !$wpdb->last_error && $exists === null;
+                            }
+                            if (!is_wp_error($result) && $result) {
+                                $job['menu'] = 0;
+                            } else {
+                                $failed_menu = (int) $job['menu'];
+                            }
                         }
                     }
                     if (
                         $defer_cleanup &&
                         !$failed_templates &&
+                        !$failed_menu &&
                         ($ids = self::import_asset_ids($job))
                     ) {
                         $job['cleanup_queue'] = [
@@ -151,7 +177,7 @@ trait LSE_Management
                 }
             }
             $job['state'] =
-                $kept || $failed_assets || $failed_templates
+                $kept || $failed_assets || $failed_templates || $failed_menu
                     ? 'partly-removed'
                     : 'removed';
             $job['cleanup'] = [
@@ -159,6 +185,7 @@ trait LSE_Management
                 'kept' => $kept,
                 'templates_kept' => $retained_templates,
                 'templates_failed' => $failed_templates,
+                'menu_failed' => $failed_menu,
                 'assets_removed' => $deleted_assets,
                 'assets_kept' => $kept_assets,
                 'assets_failed' => $failed_assets,
@@ -200,9 +227,11 @@ trait LSE_Management
     {
         $queue = $job['cleanup_queue'] ?? null;
         $total = $queue
-            ? count($queue['ids'])
+            ? $queue['total'] ?? count($queue['ids'])
             : $job['cleanup']['assets_checked'] ?? 0;
-        $checked = $queue['position'] ?? $total;
+        $checked = $queue
+            ? $total - count($queue['ids']) + $queue['position']
+            : $total;
         $failed = count($job['cleanup']['assets_failed'] ?? []);
         return [
             'id' => $job['id'],
@@ -269,6 +298,7 @@ trait LSE_Management
                 if (empty($input['retry']) || !$cleanup['assets_failed']) {
                     return self::file_cleanup_status($job);
                 }
+                $queue['total'] ??= count($queue['ids']);
                 $queue['ids'] = $cleanup['assets_failed'];
                 $queue['position'] = 0;
                 $cleanup['assets_failed'] = [];
@@ -294,7 +324,8 @@ trait LSE_Management
                 $failed,
             );
             if ($queue['position'] >= count($queue['ids'])) {
-                $cleanup['assets_checked'] = $queue['position'];
+                $cleanup['assets_checked'] =
+                    $queue['total'] ?? $queue['position'];
                 if (!$cleanup['assets_failed']) {
                     unset($job['cleanup_queue']);
                 }
@@ -335,7 +366,7 @@ trait LSE_Management
             ),
         );
         if ($wpdb->last_error) {
-            return true;
+            return null;
         }
         foreach ($data as $value) {
             if (preg_match('/"menu"\s*:\s*"?' . $id . '"?\s*[,}]/', $value)) {
@@ -376,42 +407,61 @@ trait LSE_Management
         $started = microtime(true);
         // Older imports have asset IDs in their saved jobs instead of attachment metadata.
         $shared = [];
-        $names = $wpdb->get_col(
-            $wpdb->prepare(
-                "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND LENGTH(option_name) = 41",
-                $wpdb->esc_like('_lse_job_') . '%',
-            ),
+        $candidates = array_fill_keys($ids, true);
+        $cursor = 0;
+        $legacy_filter = self::cleanup_candidate_filter(
+            'option_value',
+            $ids,
+            true,
         );
-        foreach ($names as $name) {
-            if ($name === self::key($job['id'])) {
-                continue;
+        do {
+            // Load legacy inventories in bounded groups without filling the WordPress
+            // option cache with every prior import on this site.
+            $rows = $wpdb->get_results(
+                $wpdb->prepare(
+                    "SELECT option_id, option_value FROM {$wpdb->options} WHERE option_id > %d AND option_name LIKE %s AND LENGTH(option_name) = 41 AND option_name <> %s" .
+                        $legacy_filter .
+                        ' ORDER BY option_id LIMIT 20',
+                    $cursor,
+                    $wpdb->esc_like('_lse_job_') . '%',
+                    self::key($job['id']),
+                ),
+            );
+            if ($wpdb->last_error) {
+                return [[], [], $ids, count($ids)];
             }
-            $other = get_option($name);
-            if (!is_array($other)) {
-                continue;
-            }
-            if (
-                ($other['state'] ?? '') === 'removed' &&
-                empty($other['cleanup']['dependencies_kept'])
-            ) {
-                foreach (
-                    array_merge(
-                        array_column($other['pages'] ?? [], 'id'),
-                        array_column($other['templates'] ?? [], 'id'),
-                    )
-                    as $document
+            foreach ($rows as $row) {
+                $cursor = (int) $row->option_id;
+                $other = maybe_unserialize($row->option_value);
+                if (!is_array($other)) {
+                    continue;
+                }
+                if (
+                    ($other['state'] ?? '') === 'removed' &&
+                    empty($other['cleanup']['dependencies_kept'])
                 ) {
-                    if (get_post_status($document) === 'trash') {
-                        $excluded[] = (int) $document;
+                    foreach (
+                        array_merge(
+                            array_column($other['pages'] ?? [], 'id'),
+                            array_column($other['templates'] ?? [], 'id'),
+                        )
+                        as $document
+                    ) {
+                        if (get_post_status($document) === 'trash') {
+                            $excluded[] = (int) $document;
+                        }
+                    }
+                    continue;
+                }
+                foreach ($other['assets'] ?? [] as $asset) {
+                    $asset_id = (int) $asset['id'];
+                    if (isset($candidates[$asset_id])) {
+                        $shared[$asset_id] = true;
                     }
                 }
-                continue;
             }
-            foreach ($other['assets'] ?? [] as $asset) {
-                $shared[(int) $asset['id']] = true;
-            }
-        }
-        $gallery_ids = self::gallery_attachment_ids($excluded);
+        } while (count($rows) === 20);
+        $gallery_ids = self::gallery_attachment_ids($excluded, $ids);
         if ($gallery_ids === null) {
             return [[], [], $ids, count($ids)];
         }
@@ -452,9 +502,19 @@ trait LSE_Management
                     !$can_remove ||
                     isset($shared[$id]) ||
                     isset($gallery_ids[$id]) ||
-                    !current_user_can('delete_post', $id) ||
-                    self::attachment_used_elsewhere($id, $job['id'], $excluded)
+                    !current_user_can('delete_post', $id)
                 ) {
+                    $kept[] = $id;
+                    continue;
+                }
+                $used = self::attachment_used_elsewhere(
+                    $id,
+                    $job['id'],
+                    $excluded,
+                );
+                if ($used === null) {
+                    $failed[] = $id;
+                } elseif ($used) {
                     $kept[] = $id;
                 } elseif (wp_delete_attachment($id, true)) {
                     $deleted[] = $id;
@@ -556,14 +616,40 @@ trait LSE_Management
             $where('option_value') .
             ') LIMIT 1',
         ];
-        foreach ($queries as $query) {
-            if ($wpdb->get_var($query) || $wpdb->last_error) {
-                return true;
-            }
-        }
-        return false;
+        // EXISTS can stop at the first reference. All four locations use one
+        // database round trip while the attachment lease is held.
+        $found = $wpdb->get_var(
+            'SELECT EXISTS(' . implode(') OR EXISTS(', $queries) . ')',
+        );
+        return $wpdb->last_error || $found === null ? null : (bool) $found;
     }
-    private static function gallery_attachment_ids($excluded)
+    // A broad numeric match only limits the rows returned to PHP. Exact IDs
+    // are still checked after unserializing inventories or parsing galleries.
+    private static function cleanup_candidate_filter(
+        $column,
+        $candidates,
+        $include_removed = false,
+    ) {
+        global $wpdb;
+        if (count($candidates) > 32) {
+            return '';
+        }
+        $needles = array_map('intval', $candidates);
+        if ($include_removed) {
+            // Removed jobs can contain trashed documents excluded from reference checks.
+            $needles[] = 's:5:"state";s:7:"removed";';
+        }
+        $patterns = [];
+        foreach ($needles as $needle) {
+            $patterns[] = $wpdb->prepare(
+                "$column LIKE %s",
+                '%' . $wpdb->esc_like((string) $needle) . '%',
+            );
+        }
+        return ' AND (' . implode(' OR ', $patterns) . ')';
+    }
+
+    private static function gallery_attachment_ids($excluded, $candidates)
     {
         global $wpdb;
         $exclude = implode(
@@ -575,12 +661,13 @@ trait LSE_Management
                 "SELECT post_content FROM {$wpdb->posts} WHERE ID NOT IN ($exclude) AND post_type <> 'revision' AND (post_content LIKE %s OR post_content LIKE %s)",
                 '%[gallery%',
                 '%"ids"%',
-            ),
+            ) . self::cleanup_candidate_filter('post_content', $candidates),
         );
         if ($wpdb->last_error) {
             return null;
         }
         $ids = [];
+        $wanted = array_fill_keys($candidates, true);
         foreach ($contents as $content) {
             preg_match_all(
                 '/(?:\[gallery[^\]]*\bids\s*=\s*["\']|"ids"\s*:\s*\[)([\d,\s]+)/i',
@@ -589,19 +676,24 @@ trait LSE_Management
             );
             foreach ($matches[1] as $list) {
                 foreach (explode(',', $list) as $id) {
-                    $ids[(int) $id] = true;
+                    if (isset($wanted[(int) $id])) {
+                        $ids[(int) $id] = true;
+                    }
                 }
             }
         }
         $galleries = $wpdb->get_col(
-            "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id NOT IN ($exclude) AND meta_key = '_product_image_gallery'",
+            "SELECT meta_value FROM {$wpdb->postmeta} WHERE post_id NOT IN ($exclude) AND meta_key = '_product_image_gallery'" .
+                self::cleanup_candidate_filter('meta_value', $candidates),
         );
         if ($wpdb->last_error) {
             return null;
         }
         foreach ($galleries as $gallery) {
             foreach (explode(',', $gallery) as $id) {
-                $ids[(int) $id] = true;
+                if (isset($wanted[(int) $id])) {
+                    $ids[(int) $id] = true;
+                }
             }
         }
         return $ids;
@@ -615,6 +707,9 @@ trait LSE_Management
                 '%' . $wpdb->esc_like((string) $template) . '%',
             ),
         );
+        if ($wpdb->last_error) {
+            return null;
+        }
         $contains = static function ($nodes) use (&$contains, $template) {
             foreach (is_array($nodes) ? $nodes : [] as $node) {
                 if (
@@ -711,8 +806,11 @@ trait LSE_Management
         }
         return [$index, $page, $post];
     }
-    private static function shared_stamps($id, &$cache = null, $template_ids = null)
-    {
+    private static function shared_stamps(
+        $id,
+        &$cache = null,
+        $template_ids = null,
+    ) {
         if ($template_ids === null) {
             $tree = json_decode(
                 get_post_meta($id, '_elementor_data', true) ?: '[]',
@@ -722,7 +820,9 @@ trait LSE_Management
             $walk = static function ($nodes) use (&$walk, &$found) {
                 foreach (is_array($nodes) ? $nodes : [] as $node) {
                     if (($node['widgetType'] ?? '') === 'lse-shared') {
-                        $found[(int) ($node['settings']['template_id'] ?? 0)] = true;
+                        $found[
+                            (int) ($node['settings']['template_id'] ?? 0)
+                        ] = true;
                     }
                     $walk($node['elements'] ?? []);
                 }
@@ -783,7 +883,7 @@ trait LSE_Management
     private static function backup_refresh($id)
     {
         $backup = [
-            'post_content' => get_post_field('post_content', $id),
+            'post_content' => get_post_field('post_content', $id, 'raw'),
             'meta' => [],
             'present' => [],
         ];
@@ -801,7 +901,7 @@ trait LSE_Management
             $backup['meta'][$field] = get_post_meta($id, $field, true);
             $backup['present'][$field] = metadata_exists('post', $id, $field);
         }
-        update_post_meta($id, '_lse_refresh_backup', wp_slash($backup));
+        self::write_checkpoint_meta($id, '_lse_refresh_backup', $backup);
         wp_save_post_revision($id);
     }
     public static function restore_refresh($input)
@@ -813,6 +913,17 @@ trait LSE_Management
                 $job,
                 $input['key'] ?? '',
             );
+            $journal = get_post_meta($post->ID, '_lse_save_journal', true);
+            if (!empty($journal['restore_token'])) {
+                if (
+                    $journal['restore_token'] ===
+                    ($page['restore_token'] ?? null)
+                ) {
+                    self::end_page_save($post->ID);
+                    return self::status(['job' => $job['id']]);
+                }
+                self::recover_page_save($post->ID, $job['id']);
+            }
             self::expected_page($post, $input['expected_stamp'] ?? '');
             if (
                 empty($input['consent']) ||
@@ -828,6 +939,8 @@ trait LSE_Management
                     'No previous refresh is available to restore.',
                 );
             }
+            $restore_token = bin2hex(random_bytes(16));
+            self::begin_page_save($post->ID, $job['id'], $restore_token);
             $saved = wp_update_post(
                 wp_slash([
                     'ID' => $post->ID,
@@ -845,11 +958,34 @@ trait LSE_Management
                     update_post_meta($post->ID, $field, wp_slash($value));
                 }
             }
+            wp_cache_delete($post->ID, 'post_meta');
+            foreach ($backup['meta'] as $field => $value) {
+                $expected = empty($backup['present'][$field]) ? [] : [$value];
+                if (get_post_meta($post->ID, $field) !== $expected) {
+                    self::storage_error($field);
+                }
+            }
+            if (
+                get_post_field('post_content', $post->ID, 'raw') !==
+                $backup['post_content']
+            ) {
+                self::storage_error('post_content');
+            }
             delete_post_meta($post->ID, '_elementor_css');
             delete_post_meta($post->ID, '_lse_refresh_backup');
+            self::verify_page_writes($post->ID, ['_lse_refresh_backup']);
+            $job['pages'][$index]['restore_token'] = $restore_token;
             $job['pages'][$index]['stamp'] = self::stamp($post->ID);
             self::store($job);
+            $committed = true;
+            self::end_page_save($post->ID);
             return self::status(['job' => $job['id']]);
+        } catch (Throwable $error) {
+            self::stop_page_tracking();
+            if (isset($restore_token) && empty($committed)) {
+                self::recover_page_save($post->ID, $job['id']);
+            }
+            throw $error;
         } finally {
             self::unlock($lock);
         }

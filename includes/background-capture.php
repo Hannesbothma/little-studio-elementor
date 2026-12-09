@@ -24,6 +24,27 @@ trait LSE_Background_Capture
         return is_array($state) ? $state : null;
     }
 
+    public static function staged_media_records($id, $seq)
+    {
+        // Look up only checkpoints from this administrator's live capture.
+        if (!is_string($id) || !preg_match('/^[a-f0-9]{32}$/D', $id) || !is_int($seq) || $seq < 0) {
+            return [];
+        }
+        $state = self::delivery_session($id);
+        if (!$state) {
+            // Foreground scans retain only binary records and expire with their owner session.
+            if (!get_transient(self::key($id))) {
+                return [];
+            }
+            return LSE_Spool::read('scan-' . $id, 'media-' . $seq) ?? [];
+        }
+        if ($seq > $state['seq']) {
+            return [];
+        }
+        $step = LSE_Spool::read('scan-' . $id, (string) $seq);
+        return $step['records'] ?? [];
+    }
+
     private static function store_delivery($id, $state)
     {
         set_transient(self::delivery_key($id), $state, DAY_IN_SECONDS);

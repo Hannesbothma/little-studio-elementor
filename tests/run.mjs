@@ -15,6 +15,7 @@ const run = (command, args, options = {}) =>
   });
 await run(process.execPath, ["tests/rewrite-regression.mjs"]);
 await run(process.execPath, ["tests/typography.mjs"]);
+await run(process.execPath, ["tests/final-preview.mjs"]);
 await run(process.execPath, ["tests/styles-regression.mjs"]);
 await run(process.execPath, ["tests/css-validation.mjs"]);
 await run(process.execPath, ["tests/fetch-validation.mjs"]);
@@ -77,6 +78,11 @@ blueprint.steps = blueprint.steps.map((step) =>
       }
     : step,
 );
+const elementorZip =
+  process.env.LSE_TEST_ELEMENTOR_ZIP && resolve(process.env.LSE_TEST_ELEMENTOR_ZIP);
+if (elementorZip) {
+  blueprint.steps[0].pluginData = { resource: "vfs", path: "/test-elementor/" + basename(elementorZip) };
+}
 const proZip =
   process.env.LSE_TEST_PRO_ZIP && resolve(process.env.LSE_TEST_PRO_ZIP);
 if (proZip) {
@@ -97,6 +103,7 @@ const args = [
   "--mount-before-install=" + uploads + ":/wordpress/wp-content/uploads",
   "--mount=" + root + "/tests:/tests",
   "--mount=" + root + "/dist:/packages",
+  ...(elementorZip ? ["--mount=" + dirname(elementorZip) + ":/test-elementor"] : []),
   ...(proZip ? ["--mount=" + dirname(proZip) + ":/test-pro"] : []),
   "--blueprint=" + blueprintPath,
   "--port=" + port,
@@ -145,13 +152,16 @@ try {
     "native-elementor",
     "navigation",
     "conversion-memory",
+    "capture-links-media",
     "media-regression",
     "import-regression",
     "upload-recovery",
     "capture-skip",
     "capture-recovery",
     "stream-import",
+    "import-timings",
     "stream-capture",
+    "staged-media",
     "capture-races",
     "background-work",
     ...(proZip ? ["theme-builder-work"] : []),

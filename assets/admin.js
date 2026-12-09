@@ -187,7 +187,7 @@
       browserTiming &&
       job?.id &&
       payload?.job === job.id &&
-      ["asset", "assets", "asset_lookup", "page", "stage_page"].includes(action)
+      ["asset", "assets", "captured_assets", "asset_lookup", "page", "stage_page"].includes(action)
         ? browserTiming
         : null;
     if (
@@ -393,7 +393,7 @@
         const transfers = details.restFallback ? 2 : 1;
         timed.submitted_payload_bytes +=
           transfers * (transferBytes + fileBytes);
-        if (action === "asset" || action === "assets") {
+        if (["asset", "assets", "captured_assets"].includes(action)) {
           timed.upload_ms += elapsed;
           timed.submitted_media_bytes += fileBytes;
         } else if (action === "asset_lookup") timed.lookup_ms += elapsed;
@@ -674,6 +674,27 @@
       !job.media.errors?.length
     )
       mediaTimer = setTimeout(() => processMedia(), delay);
+    else if (!busy && !mediaRunning && job?.state === "ready" && window.LSEReports.pendingLinks(job))
+      mediaTimer = setTimeout(refreshNavigation, 8000);
+  }
+  async function refreshNavigation() {
+    const current = job;
+    if (!current || busy || mediaRunning) return;
+    try {
+      const progress = await request("status", {job: current.id, navigation_progress: true});
+      if (job !== current || busy) return;
+      if (!progress.pending) {
+        const updated = await request("status", {job: current.id});
+        if (job === current && !busy) result(updated);
+        return;
+      }
+      scheduleMedia();
+    } catch (error) {
+      if (job === current && !busy) {
+        status("Waiting for WordPress to confirm navigation updates. " + error.message, true);
+        scheduleMedia();
+      }
+    }
   }
   async function processMedia(retry = false) {
     if (busy || mediaRunning || !job || job.state !== "ready") return;
@@ -685,7 +706,9 @@
     try {
       const response = await request("media_process", {
         job: current.id,
-        ...(item ? { attachment: item.id } : {}),
+        ...(item && !retry
+          ? { attachments: current.media.items.slice(0, 3).map((entry) => entry.id) }
+          : item ? { attachment: item.id } : {}),
         retry,
         restore_skipped: retry && !current.media?.pending,
       });
@@ -930,39 +953,12 @@
         ? await capturedFingerprint(project)
         : await digest(text);
       originalFile = file.name;
-      // Older native exports can omit navigation; recover known internal links, without inventing pages.
+      // Recover omitted menu definitions from the exported source markup.
       if (!project.site.navigation.length) {
-        const d = new DOMParser().parseFromString(
-          project.pages[0].html,
-          "text/html",
-        );
-        const seen = new Set();
-        for (const a of d.querySelectorAll("nav a[href]")) {
-          const href = a.getAttribute("href");
-          let found = project.pages.find((p) => p.url === href);
-          try {
-            const url = new URL(
-              href,
-              project.pages[0].url || "https://little-studio.invalid/",
-            );
-            found =
-              found ||
-              project.pages.find((p) => {
-                try {
-                  return new URL(p.url).pathname === url.pathname;
-                } catch {
-                  return false;
-                }
-              });
-          } catch {}
-          if (found && !seen.has(found.key) && a.textContent.trim()) {
-            project.site.navigation.push({
-              key: found.key,
-              label: a.textContent.trim().slice(0, 150),
-            });
-            seen.add(found.key);
-          }
-        }
+        const home = project.pages[0];
+        const doc = new DOMParser().parseFromString(home.html, "text/html");
+        const base = home.url || project.pages.find((p) => p.url)?.url;
+        project.site.navigation = M.captureNavigation(doc, base, project.pages);
       }
       $("#lse-name").value = project.title || file.name.replace(/\.json$/i, "");
       $("#lse-summary").innerHTML = [
@@ -1068,6 +1064,8 @@
       data.state === "ready"
         ? data.media?.pending
           ? "Pages saved. The final report will be available when image processing finishes."
+          : window.LSEReports.pendingLinks(data)
+            ? "Pages saved. WordPress will finish navigation updates after any open editors release their pages. The final report appears here when ready."
           : data.pages?.some((p) => p.skipped) ||
               Object.keys(data.skipped_assets || {}).length ||
               data.capture?.complete === false
@@ -1396,6 +1394,46 @@
             knownURLs.add(saved.source);
           }
         }
+        // Background capture already saved these bytes in private WordPress checkpoints.
+        // Keep uploads available for transformed assets, old captures and offload adapters.
+        const batches = new Map();
+        for (const asset of checks) {
+          if (knownURLs.has(asset.url)) continue;
+          const checkpoint = window.LSECapture?.getAssetCheckpoint?.(asset);
+          if (!checkpoint) continue;
+          const key = checkpoint.capture + "/" + checkpoint.from;
+          if (!batches.has(key)) batches.set(key, { ...checkpoint, assets: [] });
+          batches.get(key).assets.push({
+            index: checkpoint.index,
+            url: asset.url,
+            name: uploadName(asset),
+            families: fontFamilies.get(asset.url) || [],
+            alt: imageAlt.get(asset.url) || "",
+          });
+        }
+        for (const batch of batches.values()) {
+          for (let offset = 0; offset < batch.assets.length;) {
+            const items = batch.assets.slice(offset, offset + 8);
+            progress(progressStart, "Importing files already captured by WordPress…");
+            try {
+              const result = await request("captured_assets", {
+                job: job.id, capture: batch.capture, from: batch.from, assets: items,
+              });
+              if (!Number.isInteger(result.processed) || result.processed < 1 ||
+                  result.processed > items.length) break;
+              for (const saved of result.assets) {
+                job.map[saved.source] = saved.url;
+                job.assets.push(saved);
+              }
+              offset += result.processed;
+            } catch (error) {
+              // A response can be lost after WordPress registered the attachment.
+              // The normal upload path below rechecks the same job/source identity.
+              recordError(error, "Retrying captured files through the regular upload path");
+              break;
+            }
+          }
+        }
         const savedURLs = new Set(job.assets.map((asset) => asset.source));
         const pendingAssets = assetsToImport.filter(
           (asset) => !savedURLs.has(asset.url) && !skipped.has(asset.url),
@@ -1689,10 +1727,8 @@
         const requiredAssets = (pages) => {
           const needed = new Set();
           for (const page of pages) {
-            for (const index of resources.referencedAssets(
-              page.html,
-              page.css,
-              page.js,
+            for (const index of resources.referencedPageAssets(
+              page,
               source.site_css,
               JSON.stringify(page.seo || {}),
             ))
@@ -1853,15 +1889,28 @@
     }, 1500);
   }
   const reportButton = $("[data-lse-copy-report]");
-  reportButton.addEventListener("click", () => {
-    if (!$("#lse-final-report").hidden)
-      copyReport(reportButton, journal.report(job, project, originalFile));
+  async function buildFinalReport(button) {
+    const current = job;
+    if (!window.LSEReports.finalReady(current) || $("#lse-final-report").hidden) return "";
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = "Checking saved preview…";
+    try {
+      const preview = await window.LSEReports.previewEvidence(current);
+      return job === current ? journal.report(current, project, originalFile, preview) : "";
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+  reportButton.addEventListener("click", async () => {
+    const report = await buildFinalReport(reportButton);
+    if (report) await copyReport(reportButton, report);
   });
-  $("#lse-download").addEventListener("click", () => {
-    if ($("#lse-final-report").hidden) return;
-    const blob = new Blob([journal.report(job, project, originalFile)], {
-        type: "text/plain;charset=utf-8",
-      }),
+  $("#lse-download").addEventListener("click", async (event) => {
+    const report = await buildFinalReport(event.currentTarget);
+    if (!report) return;
+    const blob = new Blob([report], { type: "text/plain;charset=utf-8" }),
       a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "little-studio-elementor-report.txt";

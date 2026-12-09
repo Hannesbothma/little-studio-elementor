@@ -99,7 +99,7 @@ final class LSE_Import_Timing
         return true;
     }
 
-    public static function summary($timing, $media, $queue)
+    public static function summary($timing, $media, $queue, $pending_links = 0)
     {
         foreach ($timing['browser_sessions'] as $session) {
             foreach ($session as $field => $value) {
@@ -111,10 +111,15 @@ final class LSE_Import_Timing
             $timing['worker_wait_ms'] = $queue['wait_ms'];
         }
         $timing['resize_ms'] = $media['resize_ms'] ?? 0;
-        if (isset($timing['finalized_ms']) && empty($media['pending'])) {
+        if (
+            isset($timing['finalized_ms']) &&
+            empty($media['pending']) &&
+            !$pending_links
+        ) {
             $timing['report_ready_ms'] = max(
                 $timing['finalized_ms'],
                 $media['last_completed_ms'] ?? 0,
+                $timing['navigation_completed_ms'] ?? 0,
             );
         }
         return $timing;

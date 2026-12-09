@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { chromium } from "playwright";
 
@@ -17,13 +18,11 @@ try {
     "<!doctype html><html><head><title>" +
     title +
     "</title></head><body><main><h1>Editable heading</h1><p>Timing check</p></main></body></html>";
-  await page
-    .locator("#lse-file")
-    .setInputFiles({
-      name: "timings.html",
-      mimeType: "text/html",
-      buffer: Buffer.from(body),
-    });
+  await page.locator("#lse-file").setInputFiles({
+    name: "timings.html",
+    mimeType: "text/html",
+    buffer: Buffer.from(body),
+  });
   await page.waitForFunction(() => window.LSEAdmin.project && !LSEAdmin.busy);
   assert.equal(await page.locator("#lse-final-report").isVisible(), false);
   await page.evaluate(() => LSEAdmin.run());
@@ -47,13 +46,24 @@ try {
   assert.ok(job.timing.submitted_payload_bytes > 0);
   const report = await page.evaluate(() => LSEAdmin.importReport());
   for (const line of [
-    "First editable draft",
+    "First draft saved by WordPress",
     "All selected drafts saved",
     "Final report ready",
     "Responsive conversion",
   ]) {
     assert.ok(report.includes(line), line);
   }
+  const download = page.waitForEvent("download");
+  await page.locator("#lse-download").click();
+  const generated = await readFile(await (await download).path(), "utf8");
+  assert.match(
+    generated,
+    /WordPress page \d+\] · \d+px viewport · \d+px horizontal overflow/,
+  );
+  assert.match(
+    generated,
+    /Live booking transactions, review feed refreshes and form delivery were not exercised/,
+  );
   await page.reload();
   await page.waitForFunction(() => window.LSEAdmin);
   const reopened = await page.evaluate(

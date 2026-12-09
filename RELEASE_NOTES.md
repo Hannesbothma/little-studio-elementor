@@ -1,3 +1,10 @@
+## LS Elementor 0.12.35
+
+- Verify saved page data, preserve refresh backups until a restore succeeds, and retry cleanup after a database error.
+- Preserve published internal links and distinct menu links to sections. Match captured media to its original host and reuse eligible captured files on the WordPress server.
+- Reuse responsive layout measurements and process small groups of image sizes between status updates.
+- Show the final report after pending navigation writes finish. Report saved-preview layout observations and identify live services that still need testing.
+
 ## LS Elementor 0.12.22
 
 - Preserve single-row floated columns as editable Elementor rows and keep the source's responsive stacking breakpoint. This fixes the desktop header and sidebar layout on Quotes to Scrape.

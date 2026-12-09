@@ -977,6 +977,29 @@ final class LSE_Capture
             $from . ':' . $through . ':' . $size . ':' . $tail,
         );
     }
+    private static function stage_foreground_media($id, $result, $enabled)
+    {
+        if (!$enabled) {
+            return $result;
+        }
+        $records = [];
+        foreach ($result['records'] as $index => $record) {
+            if (isset($record['data']) && preg_match('~^(?:image/|font/|audio/|video/|application/(?:font|octet-stream))~i', $record['type'] ?? '')) {
+                $records[$index] = ['type' => $record['type'], 'data' => $record['data']];
+            }
+        }
+        if ($records) {
+            try {
+                LSE_Spool::schedule('lse_scan_prune', [get_current_user_id(), $id], DAY_IN_SECONDS);
+                LSE_Spool::write('scan-' . $id, 'media-' . $result['from'], $records);
+                $result['staged_media'] = true;
+            } catch (RuntimeException $error) {
+                // Local staging is optional. The browser still has the complete capture.
+            }
+        }
+        return $result;
+    }
+
     public static function capture_batch($input, $remaining_seconds = null)
     {
         $step_started = microtime(true);
@@ -1001,7 +1024,7 @@ final class LSE_Capture
                         $seq === $previous['from'] &&
                         ($previous['seq'] > $seq || $previous['done'])
                     ) {
-                        return $previous;
+                        return self::stage_foreground_media($id, $previous, !empty($input['stage_media']));
                     }
                     if ($seq !== $previous['seq']) {
                         throw new RuntimeException(
@@ -1151,7 +1174,7 @@ final class LSE_Capture
                 ],
                 HOUR_IN_SECONDS,
             );
-            return $result;
+            return self::stage_foreground_media($id, $result, !empty($input['stage_media']));
         } finally {
             LSE_Locks::release($lock);
         }

@@ -598,11 +598,20 @@
         .join("|"),
       "g",
     );
-    const match = (m, offset, source) =>
-      /^https?:/i.test(m.replaceAll("\\/", "/")) &&
-      /[\\\w./%~-]/.test(source.charAt(offset + m.length))
-        ? undefined
-        : lookup.get(m);
+    const match = (value, offset, source) => {
+      const url = value.replaceAll("\\/", "/");
+      // Relative resource names can only begin a URL, never match a suffix
+      // inside another host's URL, a longer path, or a different filename.
+      if (
+        !/^https?:/i.test(url) &&
+        offset &&
+        !/[\s"'(=,]/.test(source[offset - 1])
+      )
+        return undefined;
+      if (/[\\\w./%~?&-]/.test(source.charAt(offset + value.length)))
+        return undefined;
+      return lookup.get(value);
+    };
     if (map && typeof map === "object" && Object.isFrozen(map))
       rewriteCache.set(map, { expression, match });
     return apply({ expression, match });
@@ -1282,21 +1291,32 @@
       ".elementor-slides-wrapper .swiper-wrapper > .swiper-slide:not(.swiper-slide-duplicate)",
     );
   }
+  function navigationLink(a, base) {
+    const label = a?.textContent.trim().slice(0, 150);
+    const href = a?.getAttribute("href");
+    if (!label || !href) return null;
+    if (href === "#") return { label, url: "#" };
+    try {
+      const url = new URL(href, base);
+      if (
+        !["http:", "https:", "tel:", "mailto:"].includes(url.protocol) ||
+        url.username ||
+        url.password ||
+        url.href.length > 2048
+      )
+        return null;
+      return {
+        label,
+        url: url.href,
+        ...(a.target === "_blank" && { external: true }),
+      };
+    } catch {
+      return null;
+    }
+  }
   function headerMenu(nav, base) {
     if (!nav) return null;
-    const link = (a) => {
-      if (!a || !a.textContent.trim() || !a.hasAttribute("href")) return null;
-      if (a.getAttribute("href") === "#")
-        return { label: a.textContent.trim().slice(0, 150), url: "#" };
-      try {
-        const url = new URL(a.getAttribute("href"), base);
-        return ["http:", "https:", "tel:", "mailto:"].includes(url.protocol)
-          ? { label: a.textContent.trim().slice(0, 150), url: url.href }
-          : null;
-      } catch {
-        return null;
-      }
-    };
+    const link = (a) => navigationLink(a, base);
     if (nav.matches("nav.elementor-nav-menu--main")) {
       const list = (ul) => {
         if (!ul) return null;
@@ -1339,6 +1359,68 @@
       }
     }
     return items.length ? items : null;
+  }
+  function captureNavigation(doc, base, pages) {
+    const targets = new Map();
+    for (const page of pages)
+      for (const url of [page.url, ...(page.url_aliases || [])])
+        if (url) targets.set(url, page.key);
+    const bind = (item) => {
+      const url = item.url.split("#")[0];
+      const key = targets.get(url) || targets.get(url.split("?")[0]);
+      return {
+        ...item,
+        ...(key && { key }),
+        ...(item.children && { children: item.children.map(bind) }),
+      };
+    };
+    const primary = headerMenu(
+      doc.querySelector(
+        "header nav.header-nav-list, header nav.elementor-nav-menu--main",
+      ),
+      base,
+    );
+    if (primary) return primary.map(bind);
+
+    const items = [];
+    // Keep each menu's list nesting and omit duplicate desktop/mobile links
+    // only when the label, destination and children agree under the same parent.
+    function collect(container, entries, skip) {
+      for (const node of container.children) {
+        if (node === skip || node.tagName === "NAV") continue;
+        if (node.matches("a[href]")) {
+          const item = navigationLink(node, base);
+          if (item) entries.push(item);
+        } else if (node.tagName === "LI") {
+          const control = [...node.querySelectorAll("a[href], button")].find(
+            (el) => el.closest("li") === node,
+          );
+          const children = [];
+          collect(node, children, control);
+          const label = control?.textContent.trim().slice(0, 150);
+          const item =
+            control?.matches("button") && children.length && label
+              ? { label, url: "#" }
+              : navigationLink(control, base);
+          if (item) {
+            if (children.length) item.children = children;
+            entries.push(item);
+          } else entries.push(...children);
+        } else collect(node, entries, skip);
+      }
+    }
+    for (const nav of doc.querySelectorAll("nav")) collect(nav, items);
+    const unique = (entries) => {
+      const seen = new Set();
+      return entries.filter((item) => {
+        if (item.children) item.children = unique(item.children);
+        const id = JSON.stringify(item);
+        if (seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
+    };
+    return unique(items).map(bind);
   }
   function contactForm(node) {
     if (
@@ -2488,31 +2570,63 @@
     let styleChars = 0;
     let users = 0;
     let disposed = false;
+    const pathsByOrigin = new Map();
+    const aliasesByOrigin = new Map();
     project.assets.forEach((asset, index) => {
       const key = String(index);
       aliases[asset.url] = key;
       try {
-        aliases[new URL(asset.url).pathname] = key;
+        const url = new URL(asset.url);
+        if (!pathsByOrigin.has(url.origin))
+          pathsByOrigin.set(url.origin, new Map());
+        pathsByOrigin.get(url.origin).set(url.pathname + url.search, key);
       } catch {}
       if (destMap[asset.url]) aliases[destMap[asset.url]] = key;
     });
     Object.freeze(aliases);
+    function pageAliases(base) {
+      let origin;
+      try {
+        origin = new URL(base).origin;
+      } catch {
+        return aliases;
+      }
+      if (!pathsByOrigin.has(origin)) return aliases;
+      if (!aliasesByOrigin.has(origin))
+        aliasesByOrigin.set(
+          origin,
+          Object.freeze({
+            ...aliases,
+            ...Object.fromEntries(pathsByOrigin.get(origin)),
+          }),
+        );
+      return aliasesByOrigin.get(origin);
+    }
     const cleanup = () => {
       if (disposed && !users) {
         styles.clear();
         styleChars = 0;
       }
     };
-    function referencedAssets(...texts) {
+    function selectAssets(lookup, texts) {
       const selected = new Set();
       for (const text of texts)
-        rewrite(text, aliases, (index) => selected.add(Number(index)));
+        rewrite(text, lookup, (index) => selected.add(Number(index)));
       for (const url of fonts)
         if (aliases[url] !== undefined) selected.add(Number(aliases[url]));
       return selected;
     }
-    async function prepare(pageSource, css) {
-      const selected = referencedAssets(pageSource, css);
+    function referencedPageAssets(page, ...additional) {
+      return selectAssets(pageAliases(page.url), [
+        page.html,
+        page.css,
+        page.js,
+        ...additional,
+      ]);
+    }
+    async function prepare(pageSource, css, base) {
+      const lookup = pageAliases(base);
+      const selected = selectAssets(lookup, [pageSource, css]);
       const previewMap = Object.create(null),
         originalAssets = new Map();
       const pause = browserTimeSlice();
@@ -2533,7 +2647,7 @@
           blobs.set(String(index), blob);
           originalAssets.set(blob, destMap[asset.url] || asset.url);
         }
-        for (const [alias, index] of Object.entries(aliases))
+        for (const [alias, index] of Object.entries(lookup))
           if (blobs.has(index)) previewMap[alias] = blobs.get(index);
         return {
           previewMap: Object.freeze(previewMap),
@@ -2547,7 +2661,7 @@
     }
     return {
       prepare,
-      referencedAssets,
+      referencedPageAssets,
       destMap,
       styles,
       rememberStyle(key, value) {
@@ -2621,7 +2735,7 @@
     try {
       const source = resolveLinks(project, page, resources.destMap);
       const sourceCSS = (project.site_css || "") + "\n" + page.css;
-      preview = await resources.prepare(source, sourceCSS);
+      preview = await resources.prepare(source, sourceCSS, page.url);
       return await convertDocument(
         project,
         page,
@@ -3682,13 +3796,25 @@
         }
         const parents = new WeakMap(),
           inlineBoxes = new WeakMap();
+        // Read a node once at this viewport. Computed styles are live, while a
+        // rectangle is a snapshot and must be refreshed after yielding to the browser.
+        const styles = new WeakMap();
+        let boxes = new WeakMap();
+        function styleOf(node) {
+          if (!styles.has(node)) styles.set(node, w.getComputedStyle(node));
+          return styles.get(node);
+        }
+        function boxOf(node) {
+          if (!boxes.has(node)) boxes.set(node, node.getBoundingClientRect());
+          return boxes.get(node);
+        }
         const atomicInline = (node) => {
           if (inlineBoxes.has(node)) return inlineBoxes.get(node);
-          const style = w.getComputedStyle(node);
+          const style = styleOf(node);
           let value = /^inline/.test(style.display);
           if (style.display === "inline") {
             value = [...node.children].every((child) => {
-              const c = w.getComputedStyle(child);
+              const c = styleOf(child);
               return (
                 c.display === "none" ||
                 ["absolute", "fixed"].includes(c.position) ||
@@ -3701,9 +3827,12 @@
         };
         for (const entry of elements) {
           const turn = pause();
-          if (turn) await turn;
-          const s = w.getComputedStyle(entry.node),
-            content = w.getComputedStyle(entry.styleNode),
+          if (turn) {
+            await turn;
+            boxes = new WeakMap();
+          }
+          const s = styleOf(entry.node),
+            content = styleOf(entry.styleNode),
             props = {};
           for (const p of snapshotProps)
             props[p] = (
@@ -3726,7 +3855,7 @@
             });
           }
           if (!entry.widget && !entry.element.elements.length) {
-            const rect = entry.node.getBoundingClientRect();
+            const rect = boxOf(entry.node);
             props.hasBox = rect.width > 0 && rect.height > 0;
             if (
               entry.node.matches(
@@ -3772,9 +3901,9 @@
             const wrapper = entry.node.querySelector(
               ".elementor-icon-box-wrapper",
             );
-            const iconStyle = icon && w.getComputedStyle(icon);
-            const titleStyle = w.getComputedStyle(title);
-            const wrapperStyle = w.getComputedStyle(wrapper || entry.node);
+            const iconStyle = icon && styleOf(icon);
+            const titleStyle = styleOf(title);
+            const wrapperStyle = styleOf(wrapper || entry.node);
             props.iconBox = {
               size: parseFloat(iconStyle?.fontSize),
               gap: wrapperStyle.columnGap,
@@ -3793,20 +3922,20 @@
             parent === d.body &&
             s.position === "static" &&
             Math.abs(
-              entry.node.getBoundingClientRect().top -
-                parent.getBoundingClientRect().top,
+              boxOf(entry.node).top -
+                boxOf(parent).top,
             ) < 0.5
           )
             props["margin-top"] = "0px";
           if (parent) {
             if (!parents.has(parent)) {
-              const ps = w.getComputedStyle(parent);
+              const ps = styleOf(parent);
               parents.set(parent, {
                 display: ps.display,
                 width: String(
                   Math.max(
                     1,
-                    parent.getBoundingClientRect().width -
+                    boxOf(parent).width -
                       (parseFloat(ps.paddingLeft) || 0) -
                       (parseFloat(ps.paddingRight) || 0) -
                       (parseFloat(ps.borderLeftWidth) || 0) -
@@ -3819,7 +3948,7 @@
             props.parentDisplay = cached.display;
             props.parentWidth = cached.width;
           }
-          const bounds = entry.node.getBoundingClientRect();
+          const bounds = boxOf(entry.node);
           props.actualWidth = String(bounds.width);
           if (
             overflow &&
@@ -3848,7 +3977,7 @@
               .filter(safeValue);
 
           const flowChildren = [...entry.node.children].filter(
-            (node) => w.getComputedStyle(node).display !== "none",
+            (node) => styleOf(node).display !== "none",
           );
           if (
             !entry.widget &&
@@ -3857,11 +3986,11 @@
           ) {
             const columns = [];
             for (const node of flowChildren) {
-              const style = w.getComputedStyle(node);
+              const style = styleOf(node);
               if (["absolute", "fixed"].includes(style.position)) continue;
               const float = style.cssFloat;
               if (float === "left" || float === "right") {
-                const box = node.getBoundingClientRect();
+                const box = boxOf(node);
                 if (box.width >= 1 && box.height >= 1)
                   columns.push({ node, box, float });
               }
@@ -3896,7 +4025,7 @@
                         first.box.left >= box.right - 2),
                   );
               if (second) {
-                const origin = entry.node.getBoundingClientRect().left;
+                const origin = boxOf(entry.node).left;
                 const describeColumn = (column) =>
                   sourceLabel(column.node) +
                   " @x=" +
@@ -3920,8 +4049,8 @@
           if (props.inlineFlow) {
             const gaps = [];
             for (let i = 1; i < flowChildren.length; i++) {
-              const a = flowChildren[i - 1].getBoundingClientRect(),
-                b = flowChildren[i].getBoundingClientRect();
+              const a = boxOf(flowChildren[i - 1]),
+                b = boxOf(flowChildren[i]);
               if (Math.abs(a.top - b.top) < 1)
                 gaps.push(
                   Math.max(
@@ -3929,10 +4058,10 @@
                     b.left -
                       a.right -
                       (parseFloat(
-                        w.getComputedStyle(flowChildren[i - 1]).marginRight,
+                        styleOf(flowChildren[i - 1]).marginRight,
                       ) || 0) -
                       (parseFloat(
-                        w.getComputedStyle(flowChildren[i]).marginLeft,
+                        styleOf(flowChildren[i]).marginLeft,
                       ) || 0),
                   ),
                 );
@@ -4005,7 +4134,7 @@
             !props.topAuto &&
             !props.bottomAuto;
           if (entry.widget === "image") {
-            const imageStyle = w.getComputedStyle(entry.styleNode);
+            const imageStyle = styleOf(entry.styleNode);
             props.image = Object.fromEntries(
               imagePaint.map((p) => [p, imageStyle.getPropertyValue(p)]),
             );
@@ -4024,7 +4153,7 @@
             props.contentWidth = String(
               imageStyle.boxSizing === "content-box"
                 ? parseFloat(imageStyle.width)
-                : entry.styleNode.getBoundingClientRect().width,
+                : boxOf(entry.styleNode).width,
             );
             props.imageBoxWidth =
               entry.node === entry.styleNode
@@ -5908,6 +6037,7 @@
     readCapturePage,
     convertedPayload,
     headerMenu,
+    captureNavigation,
     iconSources,
     cssReferences,
     replaceCSSReferences,

@@ -341,7 +341,7 @@
         type,
         data,
       };
-      capturedAssetHashes.set(item, { data, hash: digest });
+      capturedAssetHashes.set(item, { data, hash: digest, checkpoint: record.checkpoint });
       assets.push(item);
       assetsByURL.set(packaged, item);
       nameAsset(item, url, hint);
@@ -494,7 +494,7 @@
     }
     const scriptText = new WeakMap();
     const output = [],
-      navigation = [];
+      pagesByDestination = new Map();
     let home;
     for (const [index, record] of pages.entries()) {
       onStage("Packaging page " + (index + 1) + " of " + pages.length);
@@ -786,6 +786,7 @@
         },
       });
     }
+    for (const item of output) pagesByDestination.set(item.url, item);
     for (const item of output) {
       const path =
         new URL(item.url).pathname
@@ -794,42 +795,11 @@
           .slice(0, -1)
           .join("/") + "/";
       const parent =
-        path !== "/" &&
-        output.find((p) => p.url === new URL(path, item.url).href);
+        path !== "/" && pagesByDestination.get(new URL(path, item.url).href);
       if (parent && parent.key !== item.key) item.parent_key = parent.key;
     }
-    const first = output[0],
-      { doc, base } = home,
-      seen = new Set();
-    for (const link of doc.querySelectorAll("nav a[href]")) {
-      const url = absolute(link.getAttribute("href"), base),
-        target = output.find((p) => p.url === (resources.get(url)?.url || url));
-      if (target && link.textContent.trim() && !seen.has(target.key)) {
-        navigation.push({
-          key: target.key,
-          label: link.textContent.trim().slice(0, 150),
-        });
-        seen.add(target.key);
-      }
-    }
-    const menu = M.headerMenu(
-      doc.querySelector(
-        "header nav.header-nav-list, header nav.elementor-nav-menu--main",
-      ),
-      base,
-    );
-    if (menu) {
-      const mapItems = (items) =>
-        items.map((item) => {
-          const target = output.find((p) => p.url === item.url);
-          return {
-            ...item,
-            ...(target && { key: target.key }),
-            ...(item.children && { children: mapItems(item.children) }),
-          };
-        });
-      navigation.splice(0, navigation.length, ...mapItems(menu));
-    }
+    const first = output[0];
+    const navigation = M.captureNavigation(home.doc, home.base, output);
     if (output.some((p) => p.js.trim()))
       notes.add(
         "Captured scripts will run on imported pages when Keep website interactions is enabled. Use a source you trust.",
@@ -1028,7 +998,10 @@
         navigation: project.site.navigation.flatMap(function keep(item) {
           const children = (item.children || []).flatMap(keep);
           if (included.has(item.key)) return [{ ...item, children }];
-          if (item.url) return [{ label: item.label, url: item.url, children }];
+          if (item.url) {
+            const { key, ...link } = item;
+            return [{ ...link, children }];
+          }
           return children;
         }),
       };
@@ -1190,7 +1163,7 @@
     form.querySelectorAll("input,select").forEach((el) => (el.disabled = busy));
     $("#lse-capture-close").textContent = busy ? "Cancel capture" : "Close";
   };
-  const cleanup = async (cancelImport = false) => {
+  const cleanup = async (cancelImport = false, keepCheckpoint = false) => {
     if (cancelImport && streaming?.job) {
       const active = await A.request("status", { job: streaming.job }).catch(
         (error) => {
@@ -1213,6 +1186,7 @@
     finalBatch = null;
     if (old) {
       await discardScan(old);
+      if (keepCheckpoint) return;
       try {
         await A.streamRequest("capture_cancel", { capture: old });
       } catch {}
@@ -1488,6 +1462,7 @@
           (await A.request(background ? "capture_delivery" : "capture_batch", {
             capture: session,
             seq: sequence,
+            ...(!background && { stage_media: true }),
           }));
         pending = false;
         if (cancelled) break;
@@ -1501,6 +1476,11 @@
         if (!finalBatch) {
           const from = sequence;
           const batchRecords = step.records;
+          if (background || step.staged_media) {
+            batchRecords.forEach((record, index) => {
+              record.checkpoint = { capture: session, from, index };
+            });
+          }
           if (durable) {
             try {
               await saveBatch(session, sequence, step);
@@ -1617,11 +1597,17 @@
             },
           });
           if (A.project === project) {
-            await cleanup();
             if (importAfterScan) {
               $("#lse-scripts").checked = false;
-              await A.run({ background: true });
+              try {
+                await A.run({ background: true });
+              } finally {
+                await cleanup();
+              }
             } else {
+              // The picker may run later. The next scan or the normal expiry
+              // removes completed server checkpoints if the user leaves.
+              await cleanup(false, true);
               scanSummary("Choose the pages to import.");
             }
           }
@@ -1883,6 +1869,10 @@
     getAssetHash(asset) {
       const known = capturedAssetHashes.get(asset);
       return known && known.data === asset.data ? known.hash : null;
+    },
+    getAssetCheckpoint(asset) {
+      const known = capturedAssetHashes.get(asset);
+      return known?.data === asset.data ? known.checkpoint : undefined;
     },
     get streamJob() {
       return streaming?.job;

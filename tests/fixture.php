@@ -21,6 +21,12 @@ add_filter( 'pre_http_request', static function( $reply, $args, $url ) {
     $files['/lse-capture/wide/'] = [ 'text/html', '<main>' . implode( '', array_map( static fn( $i ) => '<a href="page-' . $i . '/">Page</a>', range( 1, 201 ) ) ) . implode( '', array_map( static fn( $i ) => '<img src="image-' . $i . '.png">', range( 1, 601 ) ) ) . '</main>' ];
     $files['/lse-capture/'][1] = str_replace( '<main>', '<main>' . str_repeat( '<div class="deep-layout">', 80 ), $files['/lse-capture/'][1] );
     $files['/lse-capture/'][1] = str_replace( '</main>', str_repeat( '</div>', 80 ) . '</main>', $files['/lse-capture/'][1] );
+    // Give each staged-media test its own image bytes to force a cold import.
+    if ( preg_match( '~^/lse-capture/staged/([a-f0-9-]+)/(?:(photo\.png))?$~D', $path, $m ) ) {
+        $files[$path] = empty( $m[2] )
+            ? [ 'text/html', '<title>Staged media</title><main><h1>Room</h1><img src="photo.png" alt="Room photo"></main>' ]
+            : [ 'image/png', $files['/lse-capture/pixel.png'][1] . $m[1] ];
+    }
     if ( $path === '/lse-capture/private-redirect' ) { return [ 'headers' => [ 'location' => 'http://127.0.0.1/private' ], 'body' => '', 'response' => [ 'code' => 302, 'message' => 'Found' ], 'cookies' => [] ]; }
     if ( ! isset( $files[$path] ) ) { return [ 'headers' => [], 'body' => '', 'response' => [ 'code' => 404, 'message' => 'Not found' ], 'cookies' => [] ]; }
     return [ 'headers' => [ 'content-type' => $files[$path][0] ], 'body' => $files[$path][1], 'response' => [ 'code' => 200, 'message' => 'OK' ], 'cookies' => [] ];

@@ -24,7 +24,6 @@ trait LSE_Stream_Links
 
     public static function stream_targets($job)
     {
-        $targets = [];
         $done = array_values(
             array_filter(
                 $job['pages'],
@@ -43,10 +42,17 @@ trait LSE_Stream_Links
             ]);
             $available += array_fill_keys($found, true);
         }
-        foreach ($job['pages'] as $page) {
-            $destination = isset($available[$page['id']])
-                ? $page['url']
-                : false;
+        return self::stream_url_index($job['pages'], $available);
+    }
+
+    private static function stream_url_index($pages, $available = null)
+    {
+        $targets = [];
+        foreach ($pages as $page) {
+            $include =
+                $available === null
+                    ? $page['done'] && empty($page['skipped'])
+                    : isset($available[$page['id']]);
             foreach (
                 array_merge(
                     [$page['source_url']],
@@ -56,11 +62,48 @@ trait LSE_Stream_Links
             ) {
                 $url = LSE_Capture::url($source);
                 if ($url) {
-                    $targets[$url] = $destination;
+                    $targets[$url] = $include ? $page['url'] : false;
                 }
             }
         }
         return $targets;
+    }
+
+    // The sealed inventory is immutable. The status of each referenced target is
+    // still checked in the current request, so trashing a page takes effect immediately.
+    private static function final_stream_index($job)
+    {
+        $key = 'lse_stream_index_' . $job['id'];
+        $index = get_transient($key);
+        if (!is_array($index)) {
+            $index = self::stream_url_index($job['pages']);
+            set_transient($key, $index, HOUR_IN_SECONDS);
+        }
+        return $index;
+    }
+
+    private static function eligible_stream_destination(
+        $destination,
+        $job_id,
+        $public,
+    ) {
+        wp_parse_str(
+            (string) wp_parse_url($destination, PHP_URL_QUERY),
+            $query,
+        );
+        $target = (int) ($query['page_id'] ?? 0);
+        if (
+            !$target ||
+            get_post_type($target) !== 'page' ||
+            get_post_meta($target, '_lse_job', true) !== $job_id
+        ) {
+            return false;
+        }
+        $status = get_post_status($target);
+        return $status === 'publish' ||
+            (!$public &&
+                $status === 'draft' &&
+                current_user_can('edit_post', $target));
     }
 
     // A source query may carry tracking or interface state. WordPress routing
@@ -274,14 +317,15 @@ trait LSE_Stream_Links
             }
             if (
                 !current_user_can('edit_post', $id) ||
-                get_post_status($id) !== 'draft'
+                get_post_meta($id, '_lse_job', true) !== $job['id'] ||
+                !in_array(get_post_status($id), ['draft', 'publish'], true)
             ) {
                 self::finish_stream_links($job, $index, [
                     'counts' => ['protected' => count($fields)],
                     'notes' => [
                         'Left ' .
                         count($fields) .
-                        ' imported navigation field(s) unchanged because the page is no longer editable as a draft.',
+                        ' imported navigation field(s) unchanged because the page is no longer an editable import page.',
                     ],
                 ]);
                 return true;
@@ -296,7 +340,9 @@ trait LSE_Stream_Links
                 ]);
                 return true;
             }
-            $targets = self::stream_targets($job);
+            $targets = self::final_stream_index($job);
+            $checked_targets = [];
+            $public = get_post_status($id) === 'publish';
             $counts = ['updated' => 0, 'edited' => 0, 'unresolved' => 0];
             $examples = [];
             $changes = [];
@@ -309,6 +355,8 @@ trait LSE_Stream_Links
                     &$examples,
                     &$changes,
                     $targets,
+                    &$checked_targets,
+                    $public,
                     $page,
                     $job,
                 ) {
@@ -344,6 +392,20 @@ trait LSE_Stream_Links
                                 $targets,
                             )
                             : false;
+                    }
+                    if ($kind !== 'menu' && $next !== false) {
+                        $path = explode('?', $source, 2)[0];
+                        $base = $targets[$source] ?? ($targets[$path] ?? false);
+                        $checked_targets[
+                            $base
+                        ] ??= self::eligible_stream_destination(
+                            $base,
+                            $job['id'],
+                            $public,
+                        );
+                        if (!$checked_targets[$base]) {
+                            $next = false;
+                        }
                     }
                     if ($next === false) {
                         ++$counts['unresolved'];
@@ -487,13 +549,16 @@ trait LSE_Stream_Links
         $tree,
         $pending,
         &$unavailable = 0,
+        $public = false,
+        &$untouched = 0,
     ) {
         $eligible = [];
+        $untouched = count($pending['fields']);
         self::walk_stream_links($tree, $pending['menus'], static function (
             $key,
             $kind,
             $value,
-        ) use ($pending, &$eligible, &$unavailable) {
+        ) use ($pending, &$eligible, &$unavailable, $public, &$untouched) {
             $change = $pending['fields'][$key] ?? null;
             if (
                 !$change ||
@@ -505,6 +570,7 @@ trait LSE_Stream_Links
             ) {
                 return $value;
             }
+            --$untouched;
             $destination = $change[1];
             if (!array_key_exists($destination, $eligible)) {
                 if ($kind === 'menu') {
@@ -512,20 +578,11 @@ trait LSE_Stream_Links
                         $destination,
                     );
                 } else {
-                    wp_parse_str(
-                        (string) wp_parse_url($destination, PHP_URL_QUERY),
-                        $query,
+                    $eligible[$destination] = self::eligible_stream_destination(
+                        $destination,
+                        $pending['job'],
+                        $public,
                     );
-                    $target = (int) ($query['page_id'] ?? 0);
-                    $status = get_post_status($target);
-                    $eligible[$destination] =
-                        $target &&
-                        get_post_type($target) === 'page' &&
-                        get_post_meta($target, '_lse_job', true) ===
-                            $pending['job'] &&
-                        ($status === 'publish' ||
-                            ($status === 'draft' &&
-                                current_user_can('edit_post', $target)));
                 }
             }
             if (!$eligible[$destination]) {
@@ -544,7 +601,7 @@ trait LSE_Stream_Links
         if (
             !$pending ||
             !is_array($elements) ||
-            get_post_status($id) !== 'draft' ||
+            !in_array(get_post_status($id), ['draft', 'publish'], true) ||
             get_post_meta($id, '_lse_job', true) !== $pending['job']
         ) {
             return $elements;
@@ -563,10 +620,62 @@ trait LSE_Stream_Links
         if (!is_array($tree)) {
             return $elements;
         }
+        $unavailable = 0;
         return json_decode(
-            wp_json_encode(self::apply_pending_links($tree, $pending)),
+            wp_json_encode(
+                self::apply_pending_links(
+                    $tree,
+                    $pending,
+                    $unavailable,
+                    get_post_status($id) === 'publish',
+                ),
+            ),
             true,
         ) ?? $elements;
+    }
+
+    public static function stream_status_changed($next, $previous, $post)
+    {
+        if ($next === $previous || $post->post_type !== 'page') {
+            return;
+        }
+        if (get_post_meta($post->ID, '_lse_pending_stream_links', true)) {
+            self::invalidate_stream_render($post->ID);
+        }
+    }
+
+    // Admin polling also advances one unlocked page on hosts without a running WP-Cron.
+    private static function navigation_progress($job)
+    {
+        $pending = 0;
+        $candidate = 0;
+        foreach ($job['pages'] as $page) {
+            $count =
+                $job['reports'][$page['key']]['stream_links'][
+                    'pending_native'
+                ] ?? 0;
+            $pending += $count;
+            if ($count && !$candidate && !self::editor_is_active($page['id'])) {
+                $candidate = $page['id'];
+            }
+        }
+        if ($pending && $candidate && $job['state'] === 'ready') {
+            self::materialize_stream_links(
+                $job['owner'],
+                $job['id'],
+                $candidate,
+            );
+            $latest = self::load($job['id']);
+            $pending = array_sum(
+                array_map(
+                    static fn($report) => $report['stream_links'][
+                        'pending_native'
+                    ] ?? 0,
+                    $latest['reports'] ?? [],
+                ),
+            );
+        }
+        return ['pending' => $pending];
     }
 
     public static function project_stream_save($data, $document)
@@ -584,13 +693,15 @@ trait LSE_Stream_Links
     {
         LSE_Spool::as_owner($owner, static function () use ($job_id, $id) {
             $pending = get_post_meta($id, '_lse_pending_stream_links', true);
-            if (!$pending || $pending['job'] !== $job_id) {
+            if ($pending && $pending['job'] !== $job_id) {
                 return;
             }
             try {
                 $lease = self::lock($job_id);
             } catch (RuntimeException $e) {
-                self::schedule_stream_links($id, $pending, 10);
+                if ($pending) {
+                    self::schedule_stream_links($id, $pending, 10);
+                }
                 return;
             }
             try {
@@ -620,16 +731,27 @@ trait LSE_Stream_Links
                 $raw = get_post_meta($id, '_elementor_data', true);
                 $tree = is_string($raw) ? json_decode($raw) : null;
                 if (
+                    !$pending ||
                     get_post_meta($id, '_lse_job', true) !== $job_id ||
-                    get_post_status($id) !== 'draft' ||
+                    !in_array(
+                        get_post_status($id),
+                        ['draft', 'publish'],
+                        true,
+                    ) ||
                     !current_user_can('edit_post', $id) ||
                     !is_array($tree)
                 ) {
                     $protected = $report['stream_links']['pending_native'];
                     $report['stream_links']['pending_native'] = 0;
+                    $report['stream_links']['updated'] -= $protected;
                     $report['stream_links']['protected'] = $protected;
+                    if (isset($job['timing'])) {
+                        $job['timing'][
+                            'navigation_completed_ms'
+                        ] = LSE_Import_Timing::now();
+                    }
                     $report['warnings'][] =
-                        'The page or its Elementor data is no longer available as an editable import draft. Its native navigation was preserved.';
+                        'The saved page, navigation checkpoint or permission to update it is unavailable. Its navigation fields were left as stored.';
                     self::store($job);
                     delete_post_meta($id, '_lse_pending_stream_links');
                     return;
@@ -642,10 +764,13 @@ trait LSE_Stream_Links
                 self::schedule_stream_links($id, $pending, 30);
                 $original = wp_json_encode($tree);
                 $unavailable = 0;
+                $untouched = 0;
                 $tree = self::apply_pending_links(
                     $tree,
                     $pending,
                     $unavailable,
+                    get_post_status($id) === 'publish',
+                    $untouched,
                 );
                 if ($original !== wp_json_encode($tree)) {
                     $replacement = wp_json_encode(
@@ -679,6 +804,18 @@ trait LSE_Stream_Links
                 }
                 self::invalidate_stream_render($id);
                 $report['stream_links']['pending_native'] = 0;
+                if (isset($job['timing'])) {
+                    $job['timing'][
+                        'navigation_completed_ms'
+                    ] = LSE_Import_Timing::now();
+                }
+                if ($untouched) {
+                    $report['stream_links']['updated'] -= $untouched;
+                    $report['stream_links']['edited'] += $untouched;
+                    $report['warnings'][] =
+                        $untouched .
+                        ' navigation field(s) were edited or removed before the final save. Those edits were preserved.';
+                }
                 if ($unavailable) {
                     $report['stream_links']['updated'] -= $unavailable;
                     $report['stream_links']['unresolved'] += $unavailable;

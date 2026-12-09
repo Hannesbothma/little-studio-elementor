@@ -3,7 +3,7 @@ Contributors: littlestudio
 Requires at least: 6.8
 Tested up to: 7.1.4
 Requires PHP: 8.0
-Stable tag: 0.12.34
+Stable tag: 0.12.35
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -182,6 +182,9 @@ The WordPress capture engine fetches public pages on request; no source scripts,
 PHP files, account data or application backends are installed by capture.
 
 == Changelog ==
+
+= 0.12.35 =
+Verify page saves and restores. Preserve published and section links, match media to its origin, reuse captured media, and include saved-preview observations in the final report.
 
 = 0.12.34 =
 * Open the pasted page while later links are still being captured. Resume the same import and preserve edits as confirmed links become available.

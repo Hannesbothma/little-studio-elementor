@@ -163,8 +163,94 @@
       .map(plain)
       .join(" · ");
   }
+  function pendingLinks(job) {
+    return Object.values(job?.reports || {}).reduce(
+      (total, page) => total + (page.stream_links?.pending_native || 0),
+      0,
+    );
+  }
   function finalReady(job) {
-    return job?.state === "ready" && !job.media?.pending;
+    return job?.state === "ready" && !job.media?.pending && !pendingLinks(job);
+  }
+  // Inspect a real saved preview only when the user requests its final report.
+  // Restrict the frame to local WordPress and keep imported scripts and forms inactive.
+  async function previewEvidence(job) {
+    const page = job?.pages?.find(
+      (item) => item.done && !item.skipped && item.preview_url,
+    );
+    if (!page) return "No saved page with a preview URL was available.";
+    const url = new URL(page.preview_url, location.href);
+    if (url.origin !== location.origin)
+      return "The saved preview has a different origin and could not be inspected.";
+    const frame = document.createElement("iframe");
+    frame.setAttribute("sandbox", "allow-same-origin");
+    frame.setAttribute("aria-hidden", "true");
+    frame.tabIndex = -1;
+    Object.assign(frame.style, {
+      position: "fixed",
+      left: "-20000px",
+      top: "0",
+      width: "1440px",
+      height: "900px",
+      border: "0",
+      visibility: "hidden",
+      pointerEvents: "none",
+    });
+    let timer;
+    try {
+      const loaded = new Promise((resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              Error("The preview did not finish loading within 5 seconds."),
+            ),
+          5000,
+        );
+        frame.onload = resolve;
+        frame.onerror = () =>
+          reject(Error("WordPress could not load the saved preview."));
+      });
+      frame.src = url.href;
+      document.body.append(frame);
+      await loaded;
+      const doc = frame.contentDocument;
+      const root = doc?.querySelector(
+        '[data-elementor-id="' + Number(page.id) + '"]',
+      );
+      if (!root)
+        return (
+          "WordPress did not return the expected Elementor page for " +
+          plain(page.title) +
+          "."
+        );
+      const measurements = [];
+      for (const width of [1440, 390]) {
+        frame.style.width = width + "px";
+        // Reading the outer layout flushes the new viewport before measuring its document.
+        frame.getBoundingClientRect();
+        const viewport = doc.documentElement.clientWidth;
+        const overflow = Math.max(
+          0,
+          doc.documentElement.scrollWidth - viewport,
+        );
+        measurements.push(
+          viewport + "px viewport · " + overflow + "px horizontal overflow",
+        );
+      }
+      return (
+        plain(page.title) +
+        " [WordPress page " +
+        page.id +
+        "] · " +
+        measurements.join(" | ") +
+        ". One saved preview sampled with page scripts disabled."
+      );
+    } catch (error) {
+      return "Saved preview check unavailable. " + plain(error.message);
+    } finally {
+      clearTimeout(timer);
+      frame.remove();
+    }
   }
   function timingLines(job) {
     const t = job?.timing;
@@ -177,7 +263,7 @@
       if (Number.isFinite(value)) printed.push(label + " · " + format(value));
     };
     const milestone = (label, at) => add(label, at - t.started_ms);
-    milestone("First editable draft", t.first_saved_ms);
+    milestone("First draft saved by WordPress", t.first_saved_ms);
     const allSaved = job.pages?.every((page) => page.done);
     milestone(
       allSaved ? "All selected drafts saved" : "Last successful draft save",
@@ -313,7 +399,7 @@
       write(active.key, active.entries);
       void sync(active);
     }
-    function report(job, project, filename) {
+    function report(job, project, filename, preview) {
       const pages = job?.pages || [];
       const skippedPages = pages.filter((page) => page.skipped).length;
       const skippedFiles = Object.values(job?.skipped_assets || {});
@@ -580,7 +666,10 @@
                 pages.length +
                 " pages checked for source overflow and floated rows at 1440px, 1024px and 390px.",
               "Up to 12 floated rows are recorded per page.",
-              "Overflow measurements come from the source. Floated-row checks compare the source with converter output. The report does not render saved Elementor previews.",
+              "Source overflow and floated-row comparisons describe converter input and output.",
+              "Saved WordPress preview · " +
+                (preview || "Not sampled for this report."),
+              "Live booking transactions, review feed refreshes and form delivery were not exercised.",
               ...(layoutFindings.length
                 ? layoutFindings
                 : [
@@ -623,6 +712,8 @@
   window.LSEReports = {
     describe,
     finalReady,
+    pendingLinks,
+    previewEvidence,
     checkpoint,
     journal,
     groups,

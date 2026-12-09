@@ -59,8 +59,8 @@ final class LSE_Navigation
         }
         $ids = array_column($job['pages'], 'id', 'key');
         self::validate($items, array_keys($ids));
-        $sources = [];
-        $targets = null;
+        $sources = array_column($job['pages'], 'source_url', 'key');
+        $targets = [];
         if (isset($job['stream'])) {
             if (
                 !$job['stream']['sealed'] &&
@@ -69,11 +69,16 @@ final class LSE_Navigation
             ) {
                 return (int) $job['menu'];
             }
-            $sources = array_column($job['pages'], 'source_url', 'key');
             $targets = LSE_Importer::stream_targets($job);
             foreach ($sources as $key => $source) {
                 if (empty($targets[LSE_Capture::url($source)])) {
                     unset($ids[$key]);
+                }
+            }
+        } else {
+            foreach ($job['pages'] as $page) {
+                foreach (array_merge([$page['source_url'] ?? ''], $page['source_aliases'] ?? []) as $source) {
+                    if ($source) $targets[$source] = $page['url'];
                 }
             }
         }
@@ -162,7 +167,6 @@ final class LSE_Navigation
                         : '',
                 ];
                 $stateful_url =
-                    $targets !== null &&
                     strpbrk($item['url'] ?? '', '?#') !== false;
                 if (isset($ids[$item['key'] ?? '']) && !$stateful_url) {
                     $args += [
@@ -174,21 +178,14 @@ final class LSE_Navigation
                     $url =
                         $item['url'] ?? '' ?:
                         $sources[$item['key'] ?? ''] ?? '';
-                    if ($targets !== null && str_starts_with($url, '#') && isset($sources[$item['key'] ?? ''])) {
+                    if (str_starts_with($url, '#') && isset($sources[$item['key'] ?? ''])) {
                         $url = $sources[$item['key']] . $url;
                     }
-                    $destination =
-                        $targets === null
-                            ? $job['map'][$url] ?? $url
-                            : (LSE_Importer::stream_destination(
-                                LSE_Capture::url(
-                                    $url,
-                                    $sources[$item['key'] ?? ''] ?? '',
-                                ),
-                                $url,
-                                $targets,
-                            ) ?:
-                            $url);
+                    $destination = LSE_Importer::stream_destination(
+                        LSE_Capture::url($url, $sources[$item['key'] ?? ''] ?? ''),
+                        $url,
+                        $targets,
+                    ) ?: (isset($job['stream']) ? $url : ($job['map'][$url] ?? $url));
                     $args += [
                         'menu-item-type' => 'custom',
                         'menu-item-url' => self::url($destination),

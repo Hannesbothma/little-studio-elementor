@@ -291,6 +291,11 @@ try {
     unresolved: 1,
   });
   assert.equal(ready.reports.room.stream_links.pending_native, 3);
+  assert.equal(
+    await tab.evaluate((job) => LSEReports.finalReady(job), ready),
+    false,
+  );
+  assert.equal(ready.timing?.report_ready_ms, undefined);
   const locked = await call("test", { operation: "inspect", id: next.id });
   assert.equal(locked.elements[0].settings.link.url, home.url);
   const localHome = ready.pages[0].url;
@@ -375,6 +380,26 @@ try {
     (await call("status", { job })).reports.room.stream_links.pending_native,
     0,
   );
+  // Publish from WordPress Pages while the field update is still deferred by an editor lock.
+  await call("test", {
+    operation: "stream-target-status",
+    id: galleryId,
+    status: "publish",
+  });
+  // A public page cannot point visitors to a private draft during projection.
+  assert.equal(
+    (await view(galleryId)).editor[0].settings.link.url,
+    home.url + "#from-gallery",
+  );
+  await call("test", {
+    operation: "stream-target-status",
+    id: initial,
+    status: "publish",
+  });
+  assert.equal(
+    (await view(galleryId)).editor[0].settings.link.url,
+    localHome + "#from-gallery",
+  );
   const beforeClose = await call("test", {
     operation: "inspect",
     id: galleryId,
@@ -400,7 +425,20 @@ try {
     localHome + "#from-gallery",
   );
   const stored = await call("status", { job });
-  assert.equal(stored.pages.find((p) => p.key === gallery.key).changed, false);
+  assert.equal(
+    stored.pages.find((page) => page.key === gallery.key).changed,
+    true,
+  );
+  assert.equal(stored.reports.room.stream_links.updated, 2);
+  assert.equal(stored.reports.room.stream_links.edited, 1);
+  assert.equal(stored.reports.gallery.stream_links.pending_native, 0);
+  assert.equal(
+    await tab.evaluate(
+      (job) => LSEReports.finalReady({ ...job, media: { pending: 0 } }),
+      stored,
+    ),
+    true,
+  );
   assert.equal(stored.pages.find((p) => p.key === room.key).changed, true);
   assert.equal((await call("stream_seal", { job })).phase, "ready");
   const menu = await call("test", {

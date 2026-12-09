@@ -52,7 +52,18 @@ const project = {
     home_key: "home",
     navigation: [
       item("home"),
-      { ...item("rooms"), children: pages.slice(2).map((p) => item(p.key)) },
+      {
+        ...item("rooms"),
+        children: [
+          ...pages.slice(2).map((p) => item(p.key)),
+          { ...item("rooms"), label: "Prices", url: pages[1].url + "#prices" },
+          {
+            ...item("rooms"),
+            label: "Dates",
+            url: pages[1].url + "?view=dates&page_id=999#dates",
+          },
+        ],
+      },
       {
         label: "Book Now",
         url: "https://booking.example/reserve/",
@@ -94,15 +105,26 @@ try {
     await page.locator("#lse-status").innerText(),
   );
   const menu = await rpc("test", { operation: "navigation", job: job.id });
-  assert.equal(menu.items.length, 7);
+  assert.equal(menu.items.length, 9);
   assert.equal(menu.binding, String(menu.menu));
   const rooms = menu.items.find((n) => n.title === "rooms");
-  assert.equal(menu.items.filter((n) => n.parent === rooms.id).length, 4);
+  assert.equal(menu.items.filter((n) => n.parent === rooms.id).length, 6);
   for (const p of job.pages) {
     const entry = menu.items.find((n) => n.title === p.key);
     assert.equal(entry.object, p.id);
     assert.equal(entry.type, "post_type");
   }
+  const prices = menu.items.find((n) => n.title === "Prices");
+  const dates = menu.items.find((n) => n.title === "Dates");
+  assert.equal(prices.type, "custom");
+  assert.equal(
+    prices.url,
+    job.pages.find((p) => p.key === "rooms").url + "#prices",
+  );
+  assert.equal(
+    dates.url,
+    job.pages.find((p) => p.key === "rooms").url + "&view=dates#dates",
+  );
   const book = menu.items.find((n) => n.title === "Book Now");
   assert.equal(book.url, "https://booking.example/reserve/");
   assert.equal(book.target, "_blank");
@@ -140,13 +162,13 @@ try {
     operation: "navigation",
     job: subset.id,
   });
-  assert.equal(subsetMenu.items.length, 7);
+  assert.equal(subsetMenu.items.length, 9);
   const subsetRooms = subsetMenu.items.find((n) => n.title === "rooms");
   assert.equal(subsetRooms.type, "custom");
   assert.equal(subsetRooms.url, "https://source.example/rooms/");
   assert.equal(
     subsetMenu.items.filter((n) => n.parent === subsetRooms.id).length,
-    4,
+    6,
   );
   const bad = structuredClone(project);
   bad.site.navigation[1].children[0].url = "javascript:alert(1)";
@@ -175,7 +197,8 @@ try {
   assert.equal(await page.evaluate(() => LSEAdmin.project), null);
   const result = {
     nestedWordPressMenu: true,
-    fourRoomChildren: true,
+    fourRoomPagesAndTwoSectionLinks: true,
+    preservedMenuFragmentsAndQueryState: true,
     localPageDestinations: true,
     externalBookingTarget: true,
     nativeMenuBinding: true,
