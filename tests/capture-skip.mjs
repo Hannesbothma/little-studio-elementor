@@ -94,7 +94,9 @@ try {
     waitUntil: "domcontentloaded",
   });
   await tab.waitForFunction(() => window.LSECapture && !window.LSEManage?.busy);
-  await tab.getByRole("heading", { name: "Bring your website into Elementor" }).waitFor();
+  await tab
+    .getByRole("heading", { name: "Bring your website into Elementor" })
+    .waitFor();
   await tab.evaluate(() => {
     const original = LSEConverter.convert;
     window.convertedURLs = [];

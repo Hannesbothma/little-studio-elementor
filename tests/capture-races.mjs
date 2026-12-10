@@ -17,8 +17,8 @@ try {
   ]);
   // Playground signs in a new browser context on its first visit. Both tabs
   // must use that same session when WordPress issues their AJAX nonces.
-  await first.goto(screen);
-  await second.goto(screen);
+  await first.goto(screen, { waitUntil: "domcontentloaded", timeout: 90000 });
+  await second.goto(screen, { waitUntil: "domcontentloaded", timeout: 90000 });
   const { user, version } = await first.evaluate(() => ({
     user: LSE_CONFIG.userId,
     version: LSE_CONFIG.conversionVersion,
