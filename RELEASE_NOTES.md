@@ -1,3 +1,7 @@
+## LS Elementor 0.12.37
+
+- Keep the import screen and saved project titles visible with the Elementor 3.x admin bar.
+
 ## LS Elementor 0.12.36
 
 - Read SVG dimensions or a usable viewBox during initial media registration. On single-worker hosts, Elementor can import these images without waiting on a request to its own site.

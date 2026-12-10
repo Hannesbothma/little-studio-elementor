@@ -94,6 +94,7 @@ try {
     waitUntil: "domcontentloaded",
   });
   await tab.waitForFunction(() => window.LSECapture && !window.LSEManage?.busy);
+  await tab.getByRole("heading", { name: "Bring your website into Elementor" }).waitFor();
   await tab.evaluate(() => {
     const original = LSEConverter.convert;
     window.convertedURLs = [];
@@ -227,8 +228,7 @@ try {
   );
   await savedImport.click();
   await tab
-    .locator("#lse-project-title")
-    .getByText("Saved unfinished import")
+    .getByRole("heading", { name: "Saved unfinished import", exact: true })
     .waitFor();
   assert.equal(
     await tab.locator("#lse-flow-dialog").evaluate((d) => d.open),

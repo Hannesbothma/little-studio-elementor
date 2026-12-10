@@ -15,6 +15,8 @@
 .lse [hidden] { display: none !important; }
 .lse h1, .lse h2, .lse h3, .lse p { margin: 0; color: inherit; }
 .lse h1 { padding: 0; line-height: 1.15; font-weight: 650; }
+/* Elementor 3.x hides workspace headings on pages with its admin top bar. */
+#lse-app .lse-workspace h1:not([hidden]) { display: block !important; }
 .lse h2 { font-size: 16px; font-weight: 650; line-height: 1.4; }
 .lse h3 { font-size: 22px; line-height: 1.2; }
 .lse a { color: var(--accent); }
