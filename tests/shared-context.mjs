@@ -131,17 +131,21 @@ try {
       ready.reports[key].native_widgets,
       saved.filter((node) => node.elType === "widget").length,
     );
-    assert(
-      ready.reports[key].layout_review.some((finding) =>
-        finding.includes("negative body margins removed during conversion"),
-      ),
-    );
+    for (const width of [1440, 1024, 390]) {
+      assert(
+        ready.reports[key].layout_review.some(
+          (finding) =>
+            finding.includes(width + "px viewport") &&
+            finding.includes("negative body margins preserved inside the imported viewport"),
+        ),
+      );
+    }
   }
   assert.match(
     (await rpc("test", { id: template.id })).css,
     /--lse-captured-ink/,
   );
-  for (const width of [1440, 390]) {
+  for (const width of [1440, 1024, 390]) {
     await page.setViewportSize({ width, height: 1000 });
     await page.goto(ready.pages[0].preview_url);
     assert.equal(
@@ -165,7 +169,7 @@ try {
       await page
         .locator(".context-label")
         .evaluate((n) => getComputedStyle(n).color),
-      width === 1440 ? "rgb(18, 52, 86)" : "rgb(86, 52, 18)",
+      width > 767 ? "rgb(18, 52, 86)" : "rgb(86, 52, 18)",
     );
   }
   await page.setViewportSize({ width: 1440, height: 1000 });

@@ -634,6 +634,32 @@ trait LSE_Stream_Links
         ) ?? $elements;
     }
 
+    // Elementor 3.x builds the editor configuration before filtering additions.
+    // Use the editor's actual document so newer autosaves keep their own edits.
+    public static function legacy_stream_editor_config($config, $id)
+    {
+        if (!get_post_meta($id, '_lse_pending_stream_links', true)) {
+            return $config;
+        }
+        $documents = \Elementor\Plugin::$instance->documents;
+        $document = $documents->get_current();
+        if (!$document || (int) $document->get_main_id() !== (int) $id) {
+            $document = $documents->get_doc_or_auto_save($id);
+        }
+        if (!$document) {
+            return $config;
+        }
+        $elements = $document->get_elements_data();
+        $projected = self::projected_stream_elements($elements, $document);
+        if ($elements !== $projected) {
+            $config['elements'] = array_replace_recursive(
+                $document->get_elements_raw_data($projected, true),
+                $config['elements'] ?? [],
+            );
+        }
+        return $config;
+    }
+
     public static function stream_status_changed($next, $previous, $post)
     {
         if ($next === $previous || $post->post_type !== 'page') {

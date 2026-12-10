@@ -1,3 +1,7 @@
+## LS Elementor 0.12.38
+
+- Show confirmed internal links in the Elementor 3.x editor while an import finishes in the background.
+
 ## LS Elementor 0.12.37
 
 - Keep the import screen and saved project titles visible with the Elementor 3.x admin bar.

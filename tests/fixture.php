@@ -147,9 +147,17 @@ add_action( 'wp_ajax_lse_test', static function() {
                 wp_send_json_success(true);
             case 'stream-link-view':
                 $doc = \Elementor\Plugin::$instance->documents->get($id);
+                $elementor = \Elementor\Plugin::$instance;
+                $rendered = $elementor->frontend->get_builder_content_for_display($id);
+                if (version_compare(ELEMENTOR_VERSION, '4.0', '<')) {
+                    $elementor->editor->set_edit_mode(true);
+                    $editor = $elementor->documents->ajax_get_document_config(['id' => $id])['elements'];
+                } else {
+                    $editor = $doc->get_elements_raw_data();
+                }
                 wp_send_json_success([
-                    'render' => \Elementor\Plugin::$instance->frontend->get_builder_content_for_display($id),
-                    'editor' => $doc->get_elements_raw_data(),
+                    'render' => $rendered,
+                    'editor' => $editor,
                     'pending' => (bool) get_post_meta($id, '_lse_pending_stream_links', true),
                 ]);
             case 'stream-save-open-document':

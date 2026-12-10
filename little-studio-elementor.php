@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Little Studio to Elementor
  * Description: Capture website links or import JSON/HTML into Elementor, then manage, refresh and edit imported pages.
- * Version: 0.12.37
+ * Version: 0.12.38
  * Plugin URI: https://github.com/Hannesbothma/little-studio-elementor
  * Update URI: https://github.com/Hannesbothma/little-studio-elementor
  * Requires at least: 6.8
@@ -12,7 +12,7 @@
  * Text Domain: little-studio-elementor
  */
 if ( ! defined( 'ABSPATH' ) ) { exit; }
-define( 'LSE_VERSION', '0.12.37' );
+define( 'LSE_VERSION', '0.12.38' );
 define( 'LSE_FILE', __FILE__ );
 // Keep this identity stable while the converted Elementor output stays compatible.
 define( 'LSE_CONVERTER_VERSION', 'capture-v23-0.12.22' );
@@ -54,6 +54,7 @@ add_filter('elementor/document/load/data', ['LSE_Importer', 'projected_stream_el
 add_action('elementor/init', static function () {
     if (version_compare(ELEMENTOR_VERSION, '4.0', '<')) {
         add_filter('elementor/frontend/builder_content_data', ['LSE_Importer', 'projected_stream_elements'], 5, 2);
+        add_filter('elementor/document/config', ['LSE_Importer', 'legacy_stream_editor_config'], 5, 2);
     }
 });
 add_filter('elementor/document/save/data', ['LSE_Importer', 'project_stream_save'], 5, 2);
